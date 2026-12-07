@@ -103,6 +103,11 @@ impl Modify for SecurityAddon {
         crate::routes::user::profile,
         // News
         crate::routes::news::get_news,
+        // Payments
+        crate::routes::payments::get_recharge_info,
+        crate::routes::payments::get_recharge_info_by_id_endpoint,
+        crate::routes::payments::transaction,
+        crate::routes::payments::quickpay::quickpay_webhook,
         // Events (public)
         crate::routes::events::event_health,
         crate::routes::events::list_events,
@@ -214,6 +219,13 @@ impl Modify for SecurityAddon {
             ItemGalleryImage,
             // News
             NewsItem,
+            // Payments
+            ran_models::payments::RechargeInfo,
+            ran_models::payments::gcash::GCashTransaction,
+            ran_models::payments::wise::WiseTransaction,
+            ran_models::payments::quickpay::QuickPayCheckoutResponse,
+            ran_models::payments::quickpay::QuickPayWebhookAck,
+            crate::routes::payments::TransactionPayload,
             // Events - Registration
             RegisterRequest,
             GvgRegisterRequest,

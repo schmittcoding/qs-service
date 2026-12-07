@@ -54,6 +54,7 @@ async-smtp = "0.10.0"
 url = "2.5.4"
 hmac = "0.12"
 hex = "0.4"
+secrecy = "0.10.3"
 serde_qs = "0.15"
 actix-multipart.workspace = true
 aws-config.workspace = true

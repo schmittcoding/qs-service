@@ -109,6 +109,19 @@ pub fn validation_rate_limiter() -> Governor<RealIpKeyExtractor, actix_governor:
     Governor::new(&config)
 }
 
+/// Creates a rate limiter for provider webhook endpoints.
+/// Configuration: 1 request per second with a burst size of 60 per IP, generous enough for provider retries.
+pub fn webhook_rate_limiter() -> Governor<RealIpKeyExtractor, actix_governor::governor::middleware::NoOpMiddleware<actix_governor::governor::clock::QuantaInstant>> {
+    let config = GovernorConfigBuilder::default()
+        .seconds_per_request(1)
+        .burst_size(60)
+        .key_extractor(RealIpKeyExtractor)
+        .finish()
+        .expect("Failed to build rate limiter config");
+
+    Governor::new(&config)
+}
+
 /// Creates a rate limiter for email resend endpoints.
 /// Configuration: 1 request per 30 seconds with a burst size of 3 (allowing up to 3 requests per 90 seconds per IP).
 pub fn resend_verification_rate_limiter() -> Governor<RealIpKeyExtractor, actix_governor::governor::middleware::NoOpMiddleware<actix_governor::governor::clock::QuantaInstant>> {

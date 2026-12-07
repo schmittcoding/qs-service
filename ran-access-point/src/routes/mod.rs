@@ -10,7 +10,7 @@ mod download;
 mod item_shop;
 mod mileage_shop;
 pub mod news;
-mod payments;
+pub(crate) mod payments;
 mod rankings;
 mod transactions;
 pub mod user;

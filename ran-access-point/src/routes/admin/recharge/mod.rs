@@ -13,6 +13,8 @@ use serde_qs::Config;
 use uuid::Uuid;
 
 use crate::{constants::http_messages::http_messages::error, database::DBState};
+use crate::services::quickpay::{verify::price_to_centavos, INVALID_PRICE_MESSAGE};
+use ran_models::payments::quickpay::QUICKPAY_PAYMENT_TYPE;
 use ran_db_core::webmanager::user::cache::invalidate_profile;
 
 // Constants for performance tuning
@@ -29,6 +31,17 @@ pub fn configure(cfg: &mut actix_web::web::ServiceConfig) {
         .service(update_gateway_info)
         .service(update_recharge_info)
         .service(get_transactions);
+}
+
+/// QuickPay (type 5) packages need a whole-peso PHP price from 100 to 50000.
+fn invalid_quickpay_price(data: &AddRechargeInfo) -> Option<HttpResponse> {
+    if data.r#type == QUICKPAY_PAYMENT_TYPE && price_to_centavos(data.amount).is_err() {
+        return Some(HttpResponse::BadRequest().json(json!({
+            "status": "error",
+            "message": INVALID_PRICE_MESSAGE
+        })));
+    }
+    None
 }
 
 #[derive(Deserialize)]
@@ -264,6 +277,10 @@ async fn update_recharge_info(
     let recharge_id = path.into_inner();
     let update = data.into_inner();
 
+    if let Some(response) = invalid_quickpay_price(&update) {
+        return response;
+    }
+
     match db
         .web_db
         .update_recharge_info_by_id(recharge_id, update)
@@ -384,6 +401,11 @@ async fn add_recharge_info(
     recharge_info: web::Json<AddRechargeInfo>,
 ) -> impl Responder {
     let data: AddRechargeInfo = recharge_info.into_inner();
+
+    if let Some(response) = invalid_quickpay_price(&data) {
+        return response;
+    }
+
     let query_str: &str;
     let mut params: Vec<&dyn tiberius::ToSql> = Vec::new();
 
@@ -427,5 +449,35 @@ async fn add_recharge_info(
             log::error!("❌ Failed to add recharge info: {:?}", e);
             HttpResponse::InternalServerError().json(json!({ "error": "Failed to update status" }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(r#type: i16, amount: f64) -> AddRechargeInfo {
+        AddRechargeInfo {
+            r#type,
+            amount,
+            discount: None,
+            points: 1000.0,
+            status: 1,
+        }
+    }
+
+    #[test]
+    fn test_invalid_quickpay_price_only_for_type_5() {
+        assert!(invalid_quickpay_price(&package(QUICKPAY_PAYMENT_TYPE, 100.0)).is_none());
+        assert!(invalid_quickpay_price(&package(QUICKPAY_PAYMENT_TYPE, 50000.0)).is_none());
+
+        for amount in [99.0, 100.5, 50001.0, f64::NAN] {
+            let response = invalid_quickpay_price(&package(QUICKPAY_PAYMENT_TYPE, amount))
+                .expect("should reject the price");
+            assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
+        }
+
+        assert!(invalid_quickpay_price(&package(4, 99.0)).is_none());
+        assert!(invalid_quickpay_price(&package(1, 100.5)).is_none());
     }
 }

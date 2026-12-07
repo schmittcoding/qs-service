@@ -3,6 +3,7 @@ pub mod download;
 pub mod email;
 pub mod events;
 pub mod news;
+pub mod quickpay;
 pub mod transaction;
 pub mod user;
 pub mod report;
