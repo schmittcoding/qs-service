@@ -155,6 +155,11 @@ async fn main() -> Result<()> {
     // Start the suppression cache refresh job
     services::jobs::suppression_refresh::spawn_suppression_refresh(state_for_actix.web_db.clone(), app_state.clone());
 
+    // Start the QuickPay reconcile job (only when QuickPay is configured)
+    if app_state.quickpay.is_some() {
+        services::quickpay::reconcile::spawn_quickpay_reconcile(state_for_actix.web_db.clone(), app_state.clone());
+    }
+
     // DISABLED: Match readiness scheduler is obsolete.
     // Tower results are now set manually by admin via PUT /admin/events/matches/{match_id}/tower-results,
     // which transitions the match from 'Pending' → 'Waiting' for tally.

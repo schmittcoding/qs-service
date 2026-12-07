@@ -91,7 +91,7 @@
         "tags": ["Recharge administration"],
         "operationId": "adminUpdateRechargeInfo",
         "summary": "Replace a recharge package",
-        "description": "Full replacement of type, amount, points and status. `discount` is accepted but NOT written (absent from the UPDATE SET clause); the returned row shows the stored discount. Returns the updated row (OUTPUT inserted.*). The handler is registered twice in configure(); only the first registration is reachable.",
+        "description": "Full replacement of type, amount, points and status. When `type` is 5 (QuickPay), `amount` must be a whole-peso PHP price from 100 to 50000, checked before the DB call (400 otherwise). `discount` is accepted but NOT written (absent from the UPDATE SET clause); the returned row shows the stored discount. Returns the updated row (OUTPUT inserted.*). The handler is registered twice in configure(); only the first registration is reachable.",
         "x-source": ["ran-access-point/src/routes/admin/recharge/mod.rs#L258", "ran-db-core/src/webmanager/transaction/mod.rs#L417"],
         "security": [{"AdminBearerJWT": []}],
         "requestBody": {
@@ -106,7 +106,7 @@
             "description": "Updated package.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RechargeInfo"}}}
           },
-          "400": {"$ref": "#/components/responses/AdminBadJson"},
+          "400": {"$ref": "#/components/responses/AdminPackageRejected"},
           "401": {"$ref": "#/components/responses/AdminUnauthorized"},
           "404": {"description": "Path is not a UUID (actix plain text).", "content": {"text/plain": {"schema": {"type": "string"}}}},
           "500": {
@@ -227,7 +227,7 @@
         "tags": ["Recharge administration"],
         "operationId": "adminCreateRechargeInfo",
         "summary": "Create a recharge package",
-        "description": "Inserts a RechargeInfo row with inline SQL in the handler (RechargeID defaults to NEWSEQUENTIALID()). `discount` is written only when present and non-null. The new ID is not returned.",
+        "description": "Inserts a RechargeInfo row with inline SQL in the handler (RechargeID defaults to NEWSEQUENTIALID()). When `type` is 5 (QuickPay), `amount` must be a whole-peso PHP price from 100 to 50000, checked before any SQL (400 otherwise). `discount` is written only when present and non-null. The new ID is not returned.",
         "x-source": ["ran-access-point/src/routes/admin/recharge/mod.rs#L381"],
         "security": [{"AdminBearerJWT": []}],
         "requestBody": {
@@ -245,7 +245,7 @@
             "description": "Created.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AdminMessage"}, "example": {"message": "Added new recharge info successfully"}}}
           },
-          "400": {"$ref": "#/components/responses/AdminBadJson"},
+          "400": {"$ref": "#/components/responses/AdminPackageRejected"},
           "401": {"$ref": "#/components/responses/AdminUnauthorized"},
           "404": {
             "description": "INSERT reported zero affected rows.",
@@ -281,6 +281,13 @@
         "description": "Database failure.",
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RechargeAdminError"}, "example": {"error": "An unexpected error occurred. Please try again later."}}}
       },
+      "AdminPackageRejected": {
+        "description": "Malformed JSON or wrong field types (actix plain text; wrong Content-Type returns 415, >2 MiB returns 413), or a QuickPay (type 5) package whose amount is not a whole-peso PHP price from 100 to 50000 (JSON).",
+        "content": {
+          "text/plain": {"schema": {"type": "string"}},
+          "application/json": {"schema": {"$ref": "#/components/schemas/QuickPayPackagePriceRejected"}, "example": {"status": "error", "message": "QuickPay packages require a whole-peso PHP price from 100 to 50000"}}
+        }
+      },
       "AdminBadJson": {
         "description": "Malformed JSON or wrong field types (actix plain text). Wrong Content-Type returns 415; >2 MiB returns 413.",
         "content": {"text/plain": {"schema": {"type": "string"}}}
@@ -307,7 +314,7 @@
         "required": ["type", "amount", "points", "status"],
         "properties": {
           "type": {"$ref": "#/components/schemas/TransactionType"},
-          "amount": {"type": "number", "format": "double", "x-rust-type": "f64", "description": "Real-money price (USD for PayPal, PHP for PayMongo)."},
+          "amount": {"type": "number", "format": "double", "x-rust-type": "f64", "description": "Real-money price (USD for PayPal, PHP for PayMongo and QuickPay). Type 5 (QuickPay): whole pesos from 100 to 50000 (amount × 100 must be a multiple of 100 centavos between 10000 and 5000000), otherwise 400."},
           "discount": {"type": ["number", "null"], "format": "double", "x-rust-type": "Option<f64>", "description": "Display-only. Written on create only; ignored on update."},
           "points": {"type": "number", "format": "double", "x-rust-type": "f64", "description": "R-Coin credited on approval."},
           "status": {"$ref": "#/components/schemas/RecordStatus"}
@@ -360,6 +367,17 @@
         "properties": {"message": {"type": "string"}},
         "additionalProperties": false,
         "examples": [{"message": "Transaction updated successfully"}]
+      },
+      "QuickPayPackagePriceRejected": {
+        "type": "object",
+        "description": "400 body of add-recharge-info / update-recharge-info/{id} for a type-5 package with an invalid price (json! macro).",
+        "required": ["status", "message"],
+        "properties": {
+          "status": {"const": "error"},
+          "message": {"const": "QuickPay packages require a whole-peso PHP price from 100 to 50000"}
+        },
+        "additionalProperties": false,
+        "examples": [{"status": "error", "message": "QuickPay packages require a whole-peso PHP price from 100 to 50000"}]
       },
       "RechargeAdminError": {
         "type": "object",

@@ -1,4 +1,5 @@
 pub mod gcash;
+pub mod quickpay;
 pub mod wise;
 use base64::prelude::{Engine, BASE64_STANDARD as BASE64};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};

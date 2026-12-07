@@ -5,12 +5,12 @@
         "tags": ["Payments"],
         "operationId": "paymentsListRechargeInfo",
         "summary": "List active recharge packages",
-        "description": "Returns every RechargeInfo row with RechargeStatus = 1 as a bare JSON array. No session is read; the cookie session middleware still wraps the scope but never rejects. No pagination, no ordering clause (SQL Server row order), no caching (the generic cache is a TODO). The `type` of each package decides which payment method POST /transaction/{id} will use.",
-        "x-source": ["ran-access-point/src/routes/payments/mod.rs#L49", "ran-db-core/src/webmanager/transaction/mod.rs#L374"],
-        "security": [],
+        "description": "Returns every RechargeInfo row with RechargeStatus = 1 as a bare JSON array, except QuickPay (type 5) rows, which are kept only when QuickPay is configured on the server AND (QUICKPAY_ADMIN_ONLY is exactly 0 OR the optional session belongs to an admin, ProfileData.user_role() == \"admin\"). The session is optional and is read only when a type-5 row exists and admin-only is on; a missing or unreadable cookie means anonymous. This route never returns 401. Because type-5 visibility depends on the caller, do not cache the response in a shared/CDN cache. No pagination, no ordering clause (SQL Server row order). The `type` of each package decides which payment method POST /transaction/{id} will use.",
+        "x-source": ["ran-access-point/src/routes/payments/mod.rs#L49", "ran-access-point/src/services/quickpay/mod.rs", "ran-db-core/src/webmanager/transaction/mod.rs#L374"],
+        "security": [{}, {"UserSessionCookie": []}],
         "responses": {
           "200": {
-            "description": "Active recharge packages (status 1 only).",
+            "description": "Active recharge packages (status 1 only), with type-5 rows filtered as described.",
             "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/RechargeInfo"}}}}
           },
           "500": {"$ref": "#/components/responses/PaymentsFetchFailed"}
@@ -23,9 +23,9 @@
         "tags": ["Payments"],
         "operationId": "paymentsGetRechargeInfo",
         "summary": "Read one recharge package by ID",
-        "description": "Returns the RechargeInfo row regardless of its status (inactive packages are readable here). A nil UUID (all zeroes) returns 400. A missing row is reported as 500, not 404, because the DB layer returns an error that the handler maps to 500.",
-        "x-source": ["ran-access-point/src/routes/payments/mod.rs#L96", "ran-db-core/src/webmanager/transaction/mod.rs#L532"],
-        "security": [],
+        "description": "Returns the RechargeInfo row. Types 1–4 are returned regardless of status (inactive packages are readable here). A QuickPay (type 5) row is returned only when it passes the same visibility rule as the list (QuickPay configured, status 1, and admin-only off or the optional session is an admin); otherwise the response is byte-identical to an unknown id. A nil UUID (all zeroes) returns 400. An unknown id, a DB error and a hidden type-5 row all return 404 {\"message\":\"Recharge ID not found\"} (this route returned 500 for these before the QuickPay change). Never 401.",
+        "x-source": ["ran-access-point/src/routes/payments/mod.rs#L96", "ran-access-point/src/routes/payments/mod.rs#L120", "ran-db-core/src/webmanager/transaction/mod.rs#L532"],
+        "security": [{}, {"UserSessionCookie": []}],
         "responses": {
           "200": {
             "description": "Recharge package.",
@@ -35,8 +35,13 @@
             "description": "Nil UUID.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PaymentsErrorEnvelope"}, "example": {"error": "Invalid recharge ID format"}}}
           },
-          "404": {"$ref": "#/components/responses/PaymentsPathNotParsed"},
-          "500": {"$ref": "#/components/responses/PaymentsFetchFailed"}
+          "404": {
+            "description": "Unknown id, DB error, or a type-5 package hidden from this caller (all identical). A non-UUID path segment returns actix's plain-text 404 instead.",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/PaymentsMessageError"}, "example": {"message": "Recharge ID not found"}},
+              "text/plain": {"schema": {"type": "string"}}
+            }
+          }
         }
       }
     },
@@ -46,12 +51,12 @@
         "tags": ["Payments"],
         "operationId": "paymentsCreateTransaction",
         "summary": "Start a recharge purchase for one package",
-        "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'. A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).",
-        "x-source": ["ran-access-point/src/routes/payments/mod.rs#L649", "ran-access-point/src/routes/payments/mod.rs#L139", "ran-access-point/src/routes/payments/mod.rs#L190", "ran-access-point/src/routes/payments/mod.rs#L346", "ran-access-point/src/routes/payments/mod.rs#L597", "ran-db-core/src/webmanager/transaction/mod.rs#L574"],
+        "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n- 5 QuickPay: body MUST BE ABSENT. If a GCash or Wise body is sent anyway, the package's visibility is checked first: when the caller cannot see it (QuickPay not configured, package status != 1, or admin-only on and caller not an admin) → 404 'Recharge ID not found', exactly like an unknown id; only when it is visible → 400 'Invalid transaction data' with recharge_info. Without a body, checks run in this order before any insert: admin-only on and caller not an admin → 404 'Recharge ID not found' (same as an unknown id); QuickPay not configured → 503 quickpay_not_configured; package status != 1 → 404; price not a whole-peso PHP amount from 100 to 50000 → 400 invalid_package_price. Then inserts a pending WebTransaction (type 5) and creates a QuickPay hosted checkout (PHP centavos = amount × 100, reference = metadata.transaction_id = transaction UUID, metadata.recharge_id = package id, expires in 30 minutes, Idempotency-Key qs-checkout-{transaction_id}). The created checkout is validated (id cs_…, status open, livemode, amount, currency, reference, metadata, URL exactly https://quickpayph.com/c/{id}) and bound to the row (WebTransaction.ProviderCheckoutID) before its URL is returned as approval_url. The signed QuickPay webhook and the 30-second reconcile job settle it after re-reading the checkout from QuickPay.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'; for a QuickPay package see type 5 above (404 unless the package is visible to the caller). A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).",
+        "x-source": ["ran-access-point/src/routes/payments/mod.rs#L649", "ran-access-point/src/routes/payments/mod.rs#L139", "ran-access-point/src/routes/payments/mod.rs#L190", "ran-access-point/src/routes/payments/mod.rs#L346", "ran-access-point/src/routes/payments/mod.rs#L597", "ran-db-core/src/webmanager/transaction/mod.rs#L574", "ran-access-point/src/services/quickpay/mod.rs", "ran-db-core/src/webmanager/quickpay/mod.rs"],
         "security": [{"UserSessionCookie": []}],
         "requestBody": {
           "required": false,
-          "description": "Required for GCash (type 1) and Wise (type 3) packages; must be omitted for PayPal (type 2) and PayMongo (type 4).",
+          "description": "Required for GCash (type 1) and Wise (type 3) packages; must be omitted for PayPal (type 2), PayMongo (type 4) and QuickPay (type 5).",
           "content": {
             "application/json": {
               "schema": {"$ref": "#/components/schemas/TransactionPayload"},
@@ -65,19 +70,22 @@
         },
         "responses": {
           "200": {
-            "description": "Shape depends on the package type: TransactionAccepted for GCash/Wise, PayPalApproval for PayPal, PayMongoCheckoutCreated for PayMongo.",
+            "description": "Shape depends on the package type: TransactionAccepted for GCash/Wise, PayPalApproval for PayPal, PayMongoCheckoutCreated for PayMongo, QuickPayCheckoutResponse for QuickPay.",
             "content": {"application/json": {"schema": {"oneOf": [
               {"$ref": "#/components/schemas/TransactionAccepted"},
               {"$ref": "#/components/schemas/PayPalApproval"},
-              {"$ref": "#/components/schemas/PayMongoCheckoutCreated"}
+              {"$ref": "#/components/schemas/PayMongoCheckoutCreated"},
+              {"$ref": "#/components/schemas/QuickPayCheckoutResponse"}
             ]}}}
           },
           "400": {
-            "description": "Body validation failed (`error` key: 'Reference number cannot be empty', 'Proof image is too large', 'Invalid image format'), body missing for GCash/Wise (`message`: 'Missing transaction data'), or body/type mismatch (`message`: 'Invalid transaction data'). All variants include recharge_info.",
+            "description": "Body validation failed (`error` key: 'Reference number cannot be empty', 'Proof image is too large', 'Invalid image format'), body missing for GCash/Wise (`message`: 'Missing transaction data'), or body/type mismatch (`message`: 'Invalid transaction data', including a body sent for a type-5 package visible to the caller); these variants include recharge_info. QuickPay (type 5) package whose price is not a whole-peso PHP amount from 100 to 50000: QuickPayError invalid_package_price (no row is inserted).",
             "content": {"application/json": {"schema": {"oneOf": [
               {"$ref": "#/components/schemas/PaymentsErrorEnvelope"},
-              {"$ref": "#/components/schemas/PaymentsMessageError"}
+              {"$ref": "#/components/schemas/PaymentsMessageError"},
+              {"$ref": "#/components/schemas/QuickPayError"}
             ]}, "examples": {
+              "quickpay_price": {"value": {"status": "error", "error_code": "invalid_package_price", "message": "QuickPay packages require a whole-peso PHP price from 100 to 50000"}},
               "validation": {"value": {"error": "Reference number cannot be empty", "recharge_info": {"id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "type": 1, "amount": 500.0, "discount": null, "points": 500.0, "status": 1}}},
               "missing_body": {"value": {"message": "Missing transaction data", "recharge_info": {"id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "type": 1, "amount": 500.0, "discount": null, "points": 500.0, "status": 1}}}
             }}}
@@ -87,24 +95,37 @@
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PaymentsMessageError"}, "example": {"message": "Email verification required to use this feature", "error_code": "EMAIL_NOT_VERIFIED"}}}
           },
           "404": {
-            "description": "Recharge package not found, nil UUID, or any DB error while loading it (all collapse to the same response). A non-UUID path segment returns actix's plain-text 404 instead.",
+            "description": "Recharge package not found, nil UUID, or any DB error while loading it (all collapse to the same response). For a QuickPay (type 5) package also: admin-only is on and the caller is not an admin, or the package is inactive; and, when a GCash/Wise body is sent, any type-5 package the caller cannot see (including QuickPay not configured, which without a body would be 503). A non-UUID path segment returns actix's plain-text 404 instead.",
             "content": {
               "application/json": {"schema": {"$ref": "#/components/schemas/PaymentsMessageError"}, "example": {"message": "Recharge ID not found"}},
               "text/plain": {"schema": {"type": "string"}}
             }
           },
           "422": {
-            "description": "PayPal/PayMongo only: inserting the pending WebTransaction failed.",
+            "description": "PayPal/PayMongo/QuickPay only: inserting the pending WebTransaction failed.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PaymentsMessageError"}, "example": {"message": "Transaction processed without data", "recharge_info": {"id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "type": 2, "amount": 10.0, "discount": null, "points": 1000.0, "status": 1}}}}
           },
           "500": {
-            "description": "No session (`message`: 'No session found' — not 401), GCash/Wise insert failure (`message`: 'Error processing request' + recharge_info; this includes a proof_image that is not plain base64), PayPal order build/create failure (`error` + `details`), PayPal approval link missing (`error`), or PayMongo API failure (`message` + recharge_info).",
+            "description": "No session (`message`: 'No session found' — not 401), GCash/Wise insert failure (`message`: 'Error processing request' + recharge_info; this includes a proof_image that is not plain base64), PayPal order build/create failure (`error` + `details`), PayPal approval link missing (`error`), PayMongo API failure (`message` + recharge_info), or QuickPay checkout created but binding it to the transaction failed (QuickPayError checkout_bind_failed; the URL is never returned and the row stays Pending).",
             "content": {"application/json": {"schema": {"oneOf": [
               {"$ref": "#/components/schemas/PaymentsMessageError"},
-              {"$ref": "#/components/schemas/PaymentsErrorEnvelope"}
+              {"$ref": "#/components/schemas/PaymentsErrorEnvelope"},
+              {"$ref": "#/components/schemas/QuickPayError"}
             ]}, "examples": {
               "no_session": {"value": {"message": "No session found"}},
-              "paypal_failed": {"value": {"error": "Order creation failed", "details": "ApiError(...)"}}
+              "paypal_failed": {"value": {"error": "Order creation failed", "details": "ApiError(...)"}},
+              "quickpay_bind_failed": {"value": {"status": "error", "error_code": "checkout_bind_failed", "message": "Could not start the QuickPay checkout. Please try again."}}
+            }}}
+          },
+          "502": {
+            "description": "QuickPay only: QuickPay rejected the checkout request (a 4xx other than 409 in_progress and 429). The pending row stays (status 0, no checkout bound).",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuickPayError"}, "example": {"status": "error", "error_code": "checkout_rejected", "message": "QuickPay could not start this checkout. Please try another payment method."}}}
+          },
+          "503": {
+            "description": "QuickPay only: QuickPay is not configured on this server (checked before any insert), or the checkout call was ambiguous (timeout, transport error, 5xx, 429, 409 in_progress, an unexpected 2xx, or a created checkout that failed validation). After checkout_unavailable the pending row stays (status 0, no checkout bound) and is not retried.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuickPayError"}, "examples": {
+              "not_configured": {"value": {"status": "error", "error_code": "quickpay_not_configured", "message": "QuickPay is not configured"}},
+              "unavailable": {"value": {"status": "error", "error_code": "checkout_unavailable", "message": "QuickPay is temporarily unavailable. Please try again in a few minutes."}}
             }}}
           }
         }
@@ -180,12 +201,16 @@
     },
     "responses": {
       "PaymentsFetchFailed": {
-        "description": "Database failure (or, for the by-ID route, row not found).",
+        "description": "Database failure.",
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PaymentsErrorEnvelope"}, "example": {"error": "Failed to fetch recharge info"}}}
       },
       "PaymentsPathNotParsed": {
         "description": "Path segment is not a UUID; actix path extractor returns plain text.",
         "content": {"text/plain": {"schema": {"type": "string"}}}
+      },
+      "PaymentsRateLimited": {
+        "description": "Per-IP rate limit exceeded (actix-governor with RealIpKeyExtractor; the limit is kept per worker).",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PaymentsMessageError"}, "example": {"message": "Too many requests. Please try again later."}}}
       },
       "PaymentsBadQuery": {
         "description": "A query value has the wrong type (e.g. page=abc); actix query extractor returns plain text.",
@@ -195,10 +220,10 @@
     "schemas": {
       "TransactionType": {
         "type": "integer",
-        "enum": [1, 2, 3, 4],
+        "enum": [1, 2, 3, 4, 5],
         "x-rust-type": "i16",
-        "x-enum-names": ["GCash", "PayPal", "Wise", "PayMongo"],
-        "description": "Payment method. 1 = GCash (manual, proof + reference, admin approval), 2 = PayPal (redirect, webhook settlement, USD), 3 = Wise (manual, reference, admin approval), 4 = PayMongo (redirect, webhook settlement, PHP). Used by RechargeInfo.type, AddRechargeInfo.type and WebTransactionResponse.transaction_type. Stored as SMALLINT; there is no Rust enum, only these literal values in the dispatch match."
+        "x-enum-names": ["GCash", "PayPal", "Wise", "PayMongo", "QuickPay"],
+        "description": "Payment method. 1 = GCash (manual, proof + reference, admin approval), 2 = PayPal (redirect, webhook settlement, USD), 3 = Wise (manual, reference, admin approval), 4 = PayMongo (redirect, webhook settlement, PHP), 5 = QuickPay PH (hosted checkout redirect, signed webhook + reconcile job settlement after re-reading the checkout, PHP whole pesos 100–50000; admin-only while QUICKPAY_ADMIN_ONLY is not 0). Used by RechargeInfo.type, AddRechargeInfo.type and WebTransactionResponse.transaction_type. Stored as SMALLINT; there is no Rust enum, only these literal values in the dispatch match (plus the constant QUICKPAY_PAYMENT_TYPE = 5)."
       },
       "TransactionStatus": {
         "type": "integer",
@@ -223,7 +248,7 @@
         "properties": {
           "id": {"type": "string", "format": "uuid", "x-rust-type": "Uuid", "description": "RechargeID."},
           "type": {"$ref": "#/components/schemas/TransactionType"},
-          "amount": {"type": "number", "format": "double", "x-rust-type": "f64", "description": "RechargeAmount: real-money price. Currency is implied by type: PayPal charges USD, PayMongo charges PHP (amount × 100 centavos); GCash/Wise are paid manually."},
+          "amount": {"type": "number", "format": "double", "x-rust-type": "f64", "description": "RechargeAmount: real-money price. Currency is implied by type: PayPal charges USD, PayMongo charges PHP (amount × 100 centavos), QuickPay charges PHP (amount × 100 centavos; must be a whole peso amount from 100 to 50000); GCash/Wise are paid manually."},
           "discount": {"type": ["number", "null"], "format": "double", "x-rust-type": "Option<f64>", "description": "RechargeDiscount (MONEY; the table script declares NOT NULL DEFAULT 0, so 0.0 is the usual 'no discount' value). Display-only; never applied to the charged amount. Always present; null only if the live column allows NULL."},
           "points": {"type": "number", "format": "double", "x-rust-type": "f64", "description": "RechargePoints: R-Coin (web points) credited on approval."},
           "status": {"$ref": "#/components/schemas/RecordStatus"}
@@ -255,7 +280,7 @@
         "description": "One purchase attempt (table WebTransaction), with the proof image re-encoded to base64.",
         "required": ["transaction_id", "user_num", "user_name", "transaction_type", "transaction_time", "transaction_price", "transaction_status", "transaction_amount", "updated_at", "transaction_cost", "proof_image", "reference_code", "admin_remarks"],
         "properties": {
-          "transaction_id": {"type": "string", "format": "uuid", "x-rust-type": "Uuid", "description": "TransactionID. Also the PayPal invoice_id and PayMongo metadata.transaction_id / reference_number."},
+          "transaction_id": {"type": "string", "format": "uuid", "x-rust-type": "Uuid", "description": "TransactionID. Also the PayPal invoice_id, PayMongo metadata.transaction_id / reference_number, and QuickPay checkout reference / metadata.transaction_id."},
           "user_num": {"type": "integer", "format": "int64", "x-rust-type": "i64", "description": "UserNum of the buyer."},
           "user_name": {"type": "string", "x-rust-type": "String", "description": "UserName snapshot at purchase time."},
           "transaction_type": {"$ref": "#/components/schemas/TransactionType"},
@@ -323,7 +348,7 @@
         "examples": [{"type": "wise", "reference_number": "P123456789"}]
       },
       "TransactionPayload": {
-        "x-rust-type": "TransactionPayload (private enum in ran-access-point/src/routes/payments/mod.rs)",
+        "x-rust-type": "TransactionPayload (pub(crate) enum in ran-access-point/src/routes/payments/mod.rs)",
         "x-source": "ran-access-point/src/routes/payments/mod.rs#L38",
         "description": "Serde internally tagged enum: #[serde(tag = \"type\", rename_all = \"lowercase\")]. The variant fields sit next to `type` at the top level.",
         "oneOf": [
@@ -365,6 +390,36 @@
         },
         "additionalProperties": false,
         "examples": [{"message": "PayMongo Checkout Session created", "checkout_session_id": "cs_example123", "status": "active", "approval_url": "https://checkout.paymongo.com/cs_example123", "recharge_info": {"id": "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f", "type": 4, "amount": 499.0, "discount": null, "points": 500.0, "status": 1}}]
+      },
+      "QuickPayCheckoutResponse": {
+        "type": "object",
+        "x-rust-type": "ran_models::payments::quickpay::QuickPayCheckoutResponse",
+        "x-source": "ran-models/src/payments/quickpay/mod.rs",
+        "description": "QuickPay success. Redirect the browser to approval_url (always https://quickpayph.com/c/{checkout_session_id}; clients should check this before redirecting). QuickPay returns the buyer to QUICKPAY_SUCCESS_URL / QUICKPAY_CANCEL_URL; that redirect is not proof of payment.",
+        "required": ["message", "checkout_session_id", "status", "approval_url", "recharge_info", "transaction_id", "expires_at"],
+        "properties": {
+          "message": {"const": "QuickPay checkout created"},
+          "checkout_session_id": {"type": "string", "pattern": "^cs_[A-Za-z0-9]{1,64}$", "x-rust-type": "String", "description": "QuickPay checkout id, bound to the transaction as ProviderCheckoutID."},
+          "status": {"const": "open", "x-rust-type": "String"},
+          "approval_url": {"type": "string", "format": "uri", "pattern": "^https://quickpayph\\.com/c/cs_[A-Za-z0-9]{1,64}$", "x-rust-type": "String", "description": "QuickPay hosted checkout URL."},
+          "recharge_info": {"$ref": "#/components/schemas/RechargeInfo"},
+          "transaction_id": {"type": "string", "format": "uuid", "x-rust-type": "Uuid", "description": "The new Pending WebTransaction (unlike the other methods, it is returned)."},
+          "expires_at": {"type": ["string", "null"], "x-rust-type": "Option<String>", "description": "QuickPay's ISO-8601 expiry, passed through unchanged (30 minutes after creation)."}
+        },
+        "additionalProperties": false,
+        "examples": [{"message": "QuickPay checkout created", "checkout_session_id": "cs_example123", "status": "open", "approval_url": "https://quickpayph.com/c/cs_example123", "recharge_info": {"id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b", "type": 5, "amount": 500.0, "discount": 0.0, "points": 500.0, "status": 1}, "transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "expires_at": "2026-12-07T10:30:00Z"}]
+      },
+      "QuickPayError": {
+        "type": "object",
+        "description": "Error envelope used by every QuickPay-specific error on POST /transaction/{id} (type 5) and on the QuickPay webhook (json! macro). error_code is the stable machine code.",
+        "required": ["status", "error_code", "message"],
+        "properties": {
+          "status": {"const": "error"},
+          "error_code": {"type": "string", "enum": ["invalid_package_price", "quickpay_not_configured", "checkout_unavailable", "checkout_rejected", "checkout_bind_failed", "invalid_payment_signature", "invalid_payment_event", "processing_failed"]},
+          "message": {"type": "string"}
+        },
+        "additionalProperties": false,
+        "examples": [{"status": "error", "error_code": "checkout_unavailable", "message": "QuickPay is temporarily unavailable. Please try again in a few minutes."}]
       },
       "PaymentsMessageError": {
         "type": "object",

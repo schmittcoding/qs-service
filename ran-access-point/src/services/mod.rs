@@ -11,6 +11,7 @@ pub mod cache;
 pub mod discord;
 pub mod jobs;
 pub mod metrics;
+pub mod quickpay;
 pub mod smtp;
 pub mod ssl;
 pub mod jwt;

@@ -2,7 +2,7 @@
   "info": {
     "name": "RAN Online GS Payments & Recharge API — 2026-10-16",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
-    "description": "Source-derived examples. Fill session_cookie (value of the player session cookie after login) and admin_jwt (from POST /admin/v1/auth/authenticate). No credentials included. Webhook requests are unsigned in the current implementation and would change real transactions."
+    "description": "Source-derived examples. Fill session_cookie (value of the player session cookie after login) and admin_jwt (from POST /admin/v1/auth/authenticate). No credentials included. The PayPal and PayMongo webhook requests are unsigned in the current implementation and would change real transactions. The QuickPay webhook request needs a QuickPay-Signature header computed with your own webhook secret; without it the server answers 401."
   },
   "variable": [
     {
@@ -43,6 +43,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "Cookie",
+                "value": "{{cookie_name}}={{session_cookie}}"
               }
             ],
             "auth": {
@@ -61,7 +65,7 @@
               ],
               "query": []
             },
-            "description": "Returns every RechargeInfo row with RechargeStatus = 1 as a bare JSON array. No session is read; the cookie session middleware still wraps the scope but never rejects. No pagination, no ordering clause (SQL Server row order), no caching (the generic cache is a TODO). The `type` of each package decides which payment method POST /transaction/{id} will use.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server."
+            "description": "Returns every RechargeInfo row with RechargeStatus = 1 as a bare JSON array, except QuickPay (type 5) rows, which are kept only when QuickPay is configured on the server AND (QUICKPAY_ADMIN_ONLY is exactly 0 OR the optional session belongs to an admin, ProfileData.user_role() == \"admin\"). The session is optional and is read only when a type-5 row exists and admin-only is on; a missing or unreadable cookie means anonymous. This route never returns 401. Because type-5 visibility depends on the caller, do not cache the response in a shared/CDN cache. No pagination, no ordering clause (SQL Server row order). The `type` of each package decides which payment method POST /transaction/{id} will use.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server."
           },
           "response": []
         },
@@ -73,6 +77,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "Cookie",
+                "value": "{{cookie_name}}={{session_cookie}}"
               }
             ],
             "auth": {
@@ -92,7 +100,7 @@
               ],
               "query": []
             },
-            "description": "Returns the RechargeInfo row regardless of its status (inactive packages are readable here). A nil UUID (all zeroes) returns 400. A missing row is reported as 500, not 404, because the DB layer returns an error that the handler maps to 500.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server."
+            "description": "Returns the RechargeInfo row. Types 1–4 are returned regardless of status (inactive packages are readable here). A QuickPay (type 5) row is returned only when it passes the same visibility rule as the list (QuickPay configured, status 1, and admin-only off or the optional session is an admin); otherwise the response is byte-identical to an unknown id. A nil UUID (all zeroes) returns 400. An unknown id, a DB error and a hidden type-5 row all return 404 {\"message\":\"Recharge ID not found\"} (this route returned 500 for these before the QuickPay change). Never 401.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server."
           },
           "response": []
         },
@@ -131,7 +139,7 @@
               ],
               "query": []
             },
-            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'. A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n- 5 QuickPay: body MUST BE ABSENT. If a GCash or Wise body is sent anyway, the package's visibility is checked first: when the caller cannot see it (QuickPay not configured, package status != 1, or admin-only on and caller not an admin) → 404 'Recharge ID not found', exactly like an unknown id; only when it is visible → 400 'Invalid transaction data' with recharge_info. Without a body, checks run in this order before any insert: admin-only on and caller not an admin → 404 'Recharge ID not found' (same as an unknown id); QuickPay not configured → 503 quickpay_not_configured; package status != 1 → 404; price not a whole-peso PHP amount from 100 to 50000 → 400 invalid_package_price. Then inserts a pending WebTransaction (type 5) and creates a QuickPay hosted checkout (PHP centavos = amount × 100, reference = metadata.transaction_id = transaction UUID, metadata.recharge_id = package id, expires in 30 minutes, Idempotency-Key qs-checkout-{transaction_id}). The created checkout is validated (id cs_…, status open, livemode, amount, currency, reference, metadata, URL exactly https://quickpayph.com/c/{id}) and bound to the row (WebTransaction.ProviderCheckoutID) before its URL is returned as approval_url. The signed QuickPay webhook and the 30-second reconcile job settle it after re-reading the checkout from QuickPay.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'; for a QuickPay package see type 5 above (404 unless the package is visible to the caller). A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"type\": \"gcash\",\n  \"reference_number\": \"1023456789012\",\n  \"proof_image\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\"\n}",
@@ -179,7 +187,7 @@
               ],
               "query": []
             },
-            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'. A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n- 5 QuickPay: body MUST BE ABSENT. If a GCash or Wise body is sent anyway, the package's visibility is checked first: when the caller cannot see it (QuickPay not configured, package status != 1, or admin-only on and caller not an admin) → 404 'Recharge ID not found', exactly like an unknown id; only when it is visible → 400 'Invalid transaction data' with recharge_info. Without a body, checks run in this order before any insert: admin-only on and caller not an admin → 404 'Recharge ID not found' (same as an unknown id); QuickPay not configured → 503 quickpay_not_configured; package status != 1 → 404; price not a whole-peso PHP amount from 100 to 50000 → 400 invalid_package_price. Then inserts a pending WebTransaction (type 5) and creates a QuickPay hosted checkout (PHP centavos = amount × 100, reference = metadata.transaction_id = transaction UUID, metadata.recharge_id = package id, expires in 30 minutes, Idempotency-Key qs-checkout-{transaction_id}). The created checkout is validated (id cs_…, status open, livemode, amount, currency, reference, metadata, URL exactly https://quickpayph.com/c/{id}) and bound to the row (WebTransaction.ProviderCheckoutID) before its URL is returned as approval_url. The signed QuickPay webhook and the 30-second reconcile job settle it after re-reading the checkout from QuickPay.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'; for a QuickPay package see type 5 above (404 unless the package is visible to the caller). A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"type\": \"gcash\",\n  \"reference_number\": \"1023456789012\",\n  \"proof_image\": null\n}",
@@ -227,7 +235,7 @@
               ],
               "query": []
             },
-            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'. A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n- 5 QuickPay: body MUST BE ABSENT. If a GCash or Wise body is sent anyway, the package's visibility is checked first: when the caller cannot see it (QuickPay not configured, package status != 1, or admin-only on and caller not an admin) → 404 'Recharge ID not found', exactly like an unknown id; only when it is visible → 400 'Invalid transaction data' with recharge_info. Without a body, checks run in this order before any insert: admin-only on and caller not an admin → 404 'Recharge ID not found' (same as an unknown id); QuickPay not configured → 503 quickpay_not_configured; package status != 1 → 404; price not a whole-peso PHP amount from 100 to 50000 → 400 invalid_package_price. Then inserts a pending WebTransaction (type 5) and creates a QuickPay hosted checkout (PHP centavos = amount × 100, reference = metadata.transaction_id = transaction UUID, metadata.recharge_id = package id, expires in 30 minutes, Idempotency-Key qs-checkout-{transaction_id}). The created checkout is validated (id cs_…, status open, livemode, amount, currency, reference, metadata, URL exactly https://quickpayph.com/c/{id}) and bound to the row (WebTransaction.ProviderCheckoutID) before its URL is returned as approval_url. The signed QuickPay webhook and the 30-second reconcile job settle it after re-reading the checkout from QuickPay.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'; for a QuickPay package see type 5 above (404 unless the package is visible to the caller). A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"type\": \"wise\",\n  \"reference_number\": \"P123456789\"\n}",
@@ -271,7 +279,7 @@
               ],
               "query": []
             },
-            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'. A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server."
+            "description": "Requires a signed-in user session whose profile has is_verified = true. Loads the RechargeInfo by path ID, then dispatches on RechargeInfo.type:\n\n- 1 GCash: body REQUIRED, `{\"type\":\"gcash\",...}`. Inserts a pending WebTransaction (type 1) with reference code and optional proof image; an administrator approves it later.\n- 2 PayPal: body MUST BE ABSENT. Inserts a pending WebTransaction (type 2), creates a PayPal order (USD, intent CAPTURE, invoice_id = transaction UUID) and returns the PayPal approval URL. The PayPal webhook settles it.\n- 3 Wise: body REQUIRED, `{\"type\":\"wise\",...}`. Inserts a pending WebTransaction (type 3) with reference code; an administrator approves it later.\n- 4 PayMongo: body MUST BE ABSENT. Inserts a pending WebTransaction (type 4), creates a PayMongo checkout session (PHP centavos, card + gcash, metadata.transaction_id = transaction UUID) and returns its checkout URL as approval_url. The PayMongo webhook settles it.\n- 5 QuickPay: body MUST BE ABSENT. If a GCash or Wise body is sent anyway, the package's visibility is checked first: when the caller cannot see it (QuickPay not configured, package status != 1, or admin-only on and caller not an admin) → 404 'Recharge ID not found', exactly like an unknown id; only when it is visible → 400 'Invalid transaction data' with recharge_info. Without a body, checks run in this order before any insert: admin-only on and caller not an admin → 404 'Recharge ID not found' (same as an unknown id); QuickPay not configured → 503 quickpay_not_configured; package status != 1 → 404; price not a whole-peso PHP amount from 100 to 50000 → 400 invalid_package_price. Then inserts a pending WebTransaction (type 5) and creates a QuickPay hosted checkout (PHP centavos = amount × 100, reference = metadata.transaction_id = transaction UUID, metadata.recharge_id = package id, expires in 30 minutes, Idempotency-Key qs-checkout-{transaction_id}). The created checkout is validated (id cs_…, status open, livemode, amount, currency, reference, metadata, URL exactly https://quickpayph.com/c/{id}) and bound to the row (WebTransaction.ProviderCheckoutID) before its URL is returned as approval_url. The signed QuickPay webhook and the 30-second reconcile job settle it after re-reading the checkout from QuickPay.\n\nThe body extractor is Option<Json<TransactionPayload>>: an unparseable, wrong-content-type or oversized (>2 MiB actix default) body is silently treated as absent. Sending a body to a PayPal/PayMongo package, or the wrong tag for the package type, returns 400 'Invalid transaction data'; for a QuickPay package see type 5 above (404 unless the package is visible to the caller). A Discord notification is spawned after GCash/Wise inserts. Points are credited only when the transaction status later becomes 1 (database trigger trg_AddWebPoints).\n\nExamples are fixtures. Mutating requests create real records if sent to a live server."
           },
           "response": []
         },
@@ -588,6 +596,182 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "POST /api/v1/payments/webhook/quickpay — checkout_paid",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/payments/webhook/quickpay",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "payments",
+                "webhook",
+                "quickpay"
+              ],
+              "query": []
+            },
+            "description": "Server-to-server, called by QuickPay. No session or JWT: authenticity comes from the QuickPay-Signature HMAC, which is checked on the raw body before any JSON parsing. The handler reads the body as raw bytes (web::Bytes) and does not check Content-Type. Mounted as its own scope with a 256 KiB PayloadConfig and webhook_rate_limiter() (per IP: burst 60, then 1 request per second).\n\nProcessing order:\n\n1. QuickPay not configured (QUICKPAY_ENABLED off or invalid config) → 503 quickpay_not_configured, so QuickPay retries.\n2. Signature check (header `t=<unix>,v1=<hex>`, HMAC-SHA256 keyed with the whole whsec_ secret over `t + \".\" + raw body`, ±300 s) → 401 invalid_payment_signature on any failure.\n3. Envelope parse: invalid JSON or an `id` that is not `evt_` + 1–64 alphanumerics → 400 invalid_payment_event.\n4. `test: true`, `withdrawal.*`, `payout_account.*` and every unknown `type` → 200 {\"received\":true}, recorded (best effort) with outcome `ignored`. This happens BEFORE the livemode check, so a live-only event such as payout_account.changed is acknowledged by a test-mode server.\n5. checkout.* events: `livemode` must equal the server mode (QUICKPAY_MODE), `data` must be an object, and the checkout id (`data.id` for checkout.paid / checkout.expired, `data.checkout.id` for checkout.extra_payment) must be `cs_` + 1–64 alphanumerics → otherwise 400 invalid_payment_event.\n6. Claim the event id in QuickPayWebhookEvent (outcome `processing`). Already claimed → 200 {\"received\":true,\"duplicate\":true}. An event whose stored outcome is `failed` is re-claimed and processed again. DB error → 500 processing_failed.\n7. checkout.extra_payment → Discord alert only (refund by hand in the QuickPay dashboard), outcome `extra_payment`, 200. checkout.paid / checkout.expired → the server re-reads GET /checkouts/{id} from QuickPay and settles from THAT object (verify-before-credit); the event body is never trusted for amount or status. Verified business outcomes (credited, already_credited, left_open, expired, mismatch, unknown_checkout, unbound_checkout) all return 200.\n8. A DB error or a provider error while settling sets the outcome to `failed` and returns 500 processing_failed (503 when QuickPay itself is unavailable: timeout, transport error, 5xx or 429), so QuickPay retries.\n\nRequest headers and the body are never logged. Payer data in the event is never stored.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"evt_example001\",\n  \"type\": \"checkout.paid\",\n  \"livemode\": false,\n  \"data\": {\n    \"id\": \"cs_example123\",\n    \"object\": \"checkout\",\n    \"status\": \"paid\",\n    \"amount\": 50000,\n    \"currency\": \"PHP\",\n    \"livemode\": false,\n    \"reference\": \"9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5\",\n    \"metadata\": {\n      \"transaction_id\": \"9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5\",\n      \"recharge_id\": \"6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "POST /api/v1/payments/webhook/quickpay — checkout_expired",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/payments/webhook/quickpay",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "payments",
+                "webhook",
+                "quickpay"
+              ],
+              "query": []
+            },
+            "description": "Server-to-server, called by QuickPay. No session or JWT: authenticity comes from the QuickPay-Signature HMAC, which is checked on the raw body before any JSON parsing. The handler reads the body as raw bytes (web::Bytes) and does not check Content-Type. Mounted as its own scope with a 256 KiB PayloadConfig and webhook_rate_limiter() (per IP: burst 60, then 1 request per second).\n\nProcessing order:\n\n1. QuickPay not configured (QUICKPAY_ENABLED off or invalid config) → 503 quickpay_not_configured, so QuickPay retries.\n2. Signature check (header `t=<unix>,v1=<hex>`, HMAC-SHA256 keyed with the whole whsec_ secret over `t + \".\" + raw body`, ±300 s) → 401 invalid_payment_signature on any failure.\n3. Envelope parse: invalid JSON or an `id` that is not `evt_` + 1–64 alphanumerics → 400 invalid_payment_event.\n4. `test: true`, `withdrawal.*`, `payout_account.*` and every unknown `type` → 200 {\"received\":true}, recorded (best effort) with outcome `ignored`. This happens BEFORE the livemode check, so a live-only event such as payout_account.changed is acknowledged by a test-mode server.\n5. checkout.* events: `livemode` must equal the server mode (QUICKPAY_MODE), `data` must be an object, and the checkout id (`data.id` for checkout.paid / checkout.expired, `data.checkout.id` for checkout.extra_payment) must be `cs_` + 1–64 alphanumerics → otherwise 400 invalid_payment_event.\n6. Claim the event id in QuickPayWebhookEvent (outcome `processing`). Already claimed → 200 {\"received\":true,\"duplicate\":true}. An event whose stored outcome is `failed` is re-claimed and processed again. DB error → 500 processing_failed.\n7. checkout.extra_payment → Discord alert only (refund by hand in the QuickPay dashboard), outcome `extra_payment`, 200. checkout.paid / checkout.expired → the server re-reads GET /checkouts/{id} from QuickPay and settles from THAT object (verify-before-credit); the event body is never trusted for amount or status. Verified business outcomes (credited, already_credited, left_open, expired, mismatch, unknown_checkout, unbound_checkout) all return 200.\n8. A DB error or a provider error while settling sets the outcome to `failed` and returns 500 processing_failed (503 when QuickPay itself is unavailable: timeout, transport error, 5xx or 429), so QuickPay retries.\n\nRequest headers and the body are never logged. Payer data in the event is never stored.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"evt_example002\",\n  \"type\": \"checkout.expired\",\n  \"livemode\": false,\n  \"data\": {\n    \"id\": \"cs_example123\",\n    \"object\": \"checkout\",\n    \"status\": \"expired\",\n    \"amount\": 50000,\n    \"currency\": \"PHP\",\n    \"livemode\": false,\n    \"reference\": \"9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5\",\n    \"metadata\": {\n      \"transaction_id\": \"9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5\",\n      \"recharge_id\": \"6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "POST /api/v1/payments/webhook/quickpay — checkout_extra_payment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/payments/webhook/quickpay",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "payments",
+                "webhook",
+                "quickpay"
+              ],
+              "query": []
+            },
+            "description": "Server-to-server, called by QuickPay. No session or JWT: authenticity comes from the QuickPay-Signature HMAC, which is checked on the raw body before any JSON parsing. The handler reads the body as raw bytes (web::Bytes) and does not check Content-Type. Mounted as its own scope with a 256 KiB PayloadConfig and webhook_rate_limiter() (per IP: burst 60, then 1 request per second).\n\nProcessing order:\n\n1. QuickPay not configured (QUICKPAY_ENABLED off or invalid config) → 503 quickpay_not_configured, so QuickPay retries.\n2. Signature check (header `t=<unix>,v1=<hex>`, HMAC-SHA256 keyed with the whole whsec_ secret over `t + \".\" + raw body`, ±300 s) → 401 invalid_payment_signature on any failure.\n3. Envelope parse: invalid JSON or an `id` that is not `evt_` + 1–64 alphanumerics → 400 invalid_payment_event.\n4. `test: true`, `withdrawal.*`, `payout_account.*` and every unknown `type` → 200 {\"received\":true}, recorded (best effort) with outcome `ignored`. This happens BEFORE the livemode check, so a live-only event such as payout_account.changed is acknowledged by a test-mode server.\n5. checkout.* events: `livemode` must equal the server mode (QUICKPAY_MODE), `data` must be an object, and the checkout id (`data.id` for checkout.paid / checkout.expired, `data.checkout.id` for checkout.extra_payment) must be `cs_` + 1–64 alphanumerics → otherwise 400 invalid_payment_event.\n6. Claim the event id in QuickPayWebhookEvent (outcome `processing`). Already claimed → 200 {\"received\":true,\"duplicate\":true}. An event whose stored outcome is `failed` is re-claimed and processed again. DB error → 500 processing_failed.\n7. checkout.extra_payment → Discord alert only (refund by hand in the QuickPay dashboard), outcome `extra_payment`, 200. checkout.paid / checkout.expired → the server re-reads GET /checkouts/{id} from QuickPay and settles from THAT object (verify-before-credit); the event body is never trusted for amount or status. Verified business outcomes (credited, already_credited, left_open, expired, mismatch, unknown_checkout, unbound_checkout) all return 200.\n8. A DB error or a provider error while settling sets the outcome to `failed` and returns 500 processing_failed (503 when QuickPay itself is unavailable: timeout, transport error, 5xx or 429), so QuickPay retries.\n\nRequest headers and the body are never logged. Payer data in the event is never stored.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"evt_example003\",\n  \"type\": \"checkout.extra_payment\",\n  \"livemode\": false,\n  \"data\": {\n    \"checkout\": {\n      \"id\": \"cs_example123\",\n      \"object\": \"checkout\",\n      \"status\": \"paid\",\n      \"metadata\": {\n        \"transaction_id\": \"9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5\",\n        \"recharge_id\": \"6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b\"\n      }\n    },\n    \"payment\": {\n      \"id\": 48213,\n      \"amount\": 50000,\n      \"currency\": \"PHP\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "POST /api/v1/payments/webhook/quickpay — ignored_test",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/payments/webhook/quickpay",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "payments",
+                "webhook",
+                "quickpay"
+              ],
+              "query": []
+            },
+            "description": "Server-to-server, called by QuickPay. No session or JWT: authenticity comes from the QuickPay-Signature HMAC, which is checked on the raw body before any JSON parsing. The handler reads the body as raw bytes (web::Bytes) and does not check Content-Type. Mounted as its own scope with a 256 KiB PayloadConfig and webhook_rate_limiter() (per IP: burst 60, then 1 request per second).\n\nProcessing order:\n\n1. QuickPay not configured (QUICKPAY_ENABLED off or invalid config) → 503 quickpay_not_configured, so QuickPay retries.\n2. Signature check (header `t=<unix>,v1=<hex>`, HMAC-SHA256 keyed with the whole whsec_ secret over `t + \".\" + raw body`, ±300 s) → 401 invalid_payment_signature on any failure.\n3. Envelope parse: invalid JSON or an `id` that is not `evt_` + 1–64 alphanumerics → 400 invalid_payment_event.\n4. `test: true`, `withdrawal.*`, `payout_account.*` and every unknown `type` → 200 {\"received\":true}, recorded (best effort) with outcome `ignored`. This happens BEFORE the livemode check, so a live-only event such as payout_account.changed is acknowledged by a test-mode server.\n5. checkout.* events: `livemode` must equal the server mode (QUICKPAY_MODE), `data` must be an object, and the checkout id (`data.id` for checkout.paid / checkout.expired, `data.checkout.id` for checkout.extra_payment) must be `cs_` + 1–64 alphanumerics → otherwise 400 invalid_payment_event.\n6. Claim the event id in QuickPayWebhookEvent (outcome `processing`). Already claimed → 200 {\"received\":true,\"duplicate\":true}. An event whose stored outcome is `failed` is re-claimed and processed again. DB error → 500 processing_failed.\n7. checkout.extra_payment → Discord alert only (refund by hand in the QuickPay dashboard), outcome `extra_payment`, 200. checkout.paid / checkout.expired → the server re-reads GET /checkouts/{id} from QuickPay and settles from THAT object (verify-before-credit); the event body is never trusted for amount or status. Verified business outcomes (credited, already_credited, left_open, expired, mismatch, unknown_checkout, unbound_checkout) all return 200.\n8. A DB error or a provider error while settling sets the outcome to `failed` and returns 500 processing_failed (503 when QuickPay itself is unavailable: timeout, transport error, 5xx or 429), so QuickPay retries.\n\nRequest headers and the body are never logged. Payer data in the event is never stored.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"evt_example004\",\n  \"type\": \"checkout.paid\",\n  \"livemode\": false,\n  \"test\": true,\n  \"data\": {}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
         }
       ]
     },
@@ -812,7 +996,7 @@
               ],
               "query": []
             },
-            "description": "Full replacement of type, amount, points and status. `discount` is accepted but NOT written (absent from the UPDATE SET clause); the returned row shows the stored discount. Returns the updated row (OUTPUT inserted.*). The handler is registered twice in configure(); only the first registration is reachable.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "description": "Full replacement of type, amount, points and status. When `type` is 5 (QuickPay), `amount` must be a whole-peso PHP price from 100 to 50000, checked before the DB call (400 otherwise). `discount` is accepted but NOT written (absent from the UPDATE SET clause); the returned row shows the stored discount. Returns the updated row (OUTPUT inserted.*). The handler is registered twice in configure(); only the first registration is reachable.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"type\": 2,\n  \"amount\": 12.0,\n  \"discount\": null,\n  \"points\": 1200.0,\n  \"status\": 1\n}",
@@ -1062,7 +1246,7 @@
               ],
               "query": []
             },
-            "description": "Inserts a RechargeInfo row with inline SQL in the handler (RechargeID defaults to NEWSEQUENTIALID()). `discount` is written only when present and non-null. The new ID is not returned.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "description": "Inserts a RechargeInfo row with inline SQL in the handler (RechargeID defaults to NEWSEQUENTIALID()). When `type` is 5 (QuickPay), `amount` must be a whole-peso PHP price from 100 to 50000, checked before any SQL (400 otherwise). `discount` is written only when present and non-null. The new ID is not returned.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"type\": 2,\n  \"amount\": 10.0,\n  \"points\": 1000.0,\n  \"status\": 1\n}",
@@ -1112,7 +1296,7 @@
               ],
               "query": []
             },
-            "description": "Inserts a RechargeInfo row with inline SQL in the handler (RechargeID defaults to NEWSEQUENTIALID()). `discount` is written only when present and non-null. The new ID is not returned.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
+            "description": "Inserts a RechargeInfo row with inline SQL in the handler (RechargeID defaults to NEWSEQUENTIALID()). When `type` is 5 (QuickPay), `amount` must be a whole-peso PHP price from 100 to 50000, checked before any SQL (400 otherwise). `discount` is written only when present and non-null. The new ID is not returned.\n\nExamples are fixtures. Mutating requests create real records if sent to a live server.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"type\": 1,\n  \"amount\": 500.0,\n  \"discount\": 10.0,\n  \"points\": 550.0,\n  \"status\": 1\n}",

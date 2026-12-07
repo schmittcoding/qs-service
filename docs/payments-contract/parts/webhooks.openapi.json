@@ -82,10 +82,143 @@
           }
         }
       }
+    },
+    "/api/v1/payments/webhook/quickpay": {
+      "post": {
+        "tags": ["Provider webhooks"],
+        "operationId": "webhookQuickPay",
+        "summary": "Receive signed QuickPay checkout events",
+        "description": "Server-to-server, called by QuickPay. No session or JWT: authenticity comes from the QuickPay-Signature HMAC, which is checked on the raw body before any JSON parsing. The handler reads the body as raw bytes (web::Bytes) and does not check Content-Type. Mounted as its own scope with a 256 KiB PayloadConfig and webhook_rate_limiter() (per IP: burst 60, then 1 request per second).\n\nProcessing order:\n\n1. QuickPay not configured (QUICKPAY_ENABLED off or invalid config) → 503 quickpay_not_configured, so QuickPay retries.\n2. Signature check (header `t=<unix>,v1=<hex>`, HMAC-SHA256 keyed with the whole whsec_ secret over `t + \".\" + raw body`, ±300 s) → 401 invalid_payment_signature on any failure.\n3. Envelope parse: invalid JSON or an `id` that is not `evt_` + 1–64 alphanumerics → 400 invalid_payment_event.\n4. `test: true`, `withdrawal.*`, `payout_account.*` and every unknown `type` → 200 {\"received\":true}, recorded (best effort) with outcome `ignored`. This happens BEFORE the livemode check, so a live-only event such as payout_account.changed is acknowledged by a test-mode server.\n5. checkout.* events: `livemode` must equal the server mode (QUICKPAY_MODE), `data` must be an object, and the checkout id (`data.id` for checkout.paid / checkout.expired, `data.checkout.id` for checkout.extra_payment) must be `cs_` + 1–64 alphanumerics → otherwise 400 invalid_payment_event.\n6. Claim the event id in QuickPayWebhookEvent (outcome `processing`). Already claimed → 200 {\"received\":true,\"duplicate\":true}. An event whose stored outcome is `failed` is re-claimed and processed again. DB error → 500 processing_failed.\n7. checkout.extra_payment → Discord alert only (refund by hand in the QuickPay dashboard), outcome `extra_payment`, 200. checkout.paid / checkout.expired → the server re-reads GET /checkouts/{id} from QuickPay and settles from THAT object (verify-before-credit); the event body is never trusted for amount or status. Verified business outcomes (credited, already_credited, left_open, expired, mismatch, unknown_checkout, unbound_checkout) all return 200.\n8. A DB error or a provider error while settling sets the outcome to `failed` and returns 500 processing_failed (503 when QuickPay itself is unavailable: timeout, transport error, 5xx or 429), so QuickPay retries.\n\nRequest headers and the body are never logged. Payer data in the event is never stored.",
+        "x-source": ["ran-access-point/src/routes/payments/quickpay.rs", "ran-access-point/src/services/quickpay/verify.rs", "ran-access-point/src/services/quickpay/settle.rs", "ran-db-core/src/webmanager/quickpay/mod.rs"],
+        "x-caller": "QuickPay",
+        "x-request-body-limit-bytes": 262144,
+        "x-rate-limit": "Per client IP (RealIpKeyExtractor: X-Forwarded-For, X-Real-IP, then peer address), per worker: burst 60, then 1 request per second.",
+        "security": [],
+        "parameters": [
+          {"name": "QuickPay-Signature", "in": "header", "required": true, "schema": {"type": "string", "maxLength": 1024, "pattern": "^(t=[0-9]{1,12},v1=[0-9a-f]{64}|v1=[0-9a-f]{64},t=[0-9]{1,12})$"}, "example": "t=1796630400,v1=0000000000000000000000000000000000000000000000000000000000000000", "description": "Exactly one header. Comma-separated `key=value` pairs; only `t` (Unix seconds, within ±300 s of the server clock) and `v1` (64 lowercase hex chars) are allowed, each exactly once. v1 = hex(HMAC-SHA256(key = the whole QUICKPAY_WEBHOOK_SECRET string including its whsec_ prefix, message = t as received + \".\" + raw request body)). Compared in constant time."}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Raw signed QuickPay event JSON. The signature covers these exact bytes; do not re-serialize before verifying.",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/QuickPayWebhookEnvelope"},
+            "examples": {
+              "checkout_paid": {"summary": "checkout.paid (checkout id at data.id)", "value": {"id": "evt_example001", "type": "checkout.paid", "livemode": false, "data": {"id": "cs_example123", "object": "checkout", "status": "paid", "amount": 50000, "currency": "PHP", "livemode": false, "reference": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "metadata": {"transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"}}}},
+              "checkout_expired": {"summary": "checkout.expired (checkout id at data.id)", "value": {"id": "evt_example002", "type": "checkout.expired", "livemode": false, "data": {"id": "cs_example123", "object": "checkout", "status": "expired", "amount": 50000, "currency": "PHP", "livemode": false, "reference": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "metadata": {"transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"}}}},
+              "checkout_extra_payment": {"summary": "checkout.extra_payment (checkout id at data.checkout.id, integer data.payment.id)", "value": {"id": "evt_example003", "type": "checkout.extra_payment", "livemode": false, "data": {"checkout": {"id": "cs_example123", "object": "checkout", "status": "paid", "metadata": {"transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"}}, "payment": {"id": 48213, "amount": 50000, "currency": "PHP"}}}},
+              "ignored_test": {"summary": "Dashboard test event (acknowledged, not processed)", "value": {"id": "evt_example004", "type": "checkout.paid", "livemode": false, "test": true, "data": {}}}
+            }
+          }}
+        },
+        "responses": {
+          "200": {
+            "description": "Event accepted: processed (any verified business outcome), ignored, or a duplicate delivery. QuickPay does not retry a 200.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuickPayWebhookAck"}, "examples": {
+              "received": {"value": {"received": true}},
+              "duplicate": {"value": {"received": true, "duplicate": true}}
+            }}}
+          },
+          "400": {
+            "description": "Signature valid but the envelope is unusable: invalid JSON, event id not evt_…, livemode differs from the server mode on a checkout.* event, data not an object, or a missing/malformed checkout id.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuickPayError"}, "example": {"status": "error", "error_code": "invalid_payment_event", "message": "Invalid event"}}}
+          },
+          "401": {
+            "description": "QuickPay-Signature missing, repeated, longer than 1024 bytes, malformed, outside ±300 s, or not matching the body.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuickPayError"}, "example": {"status": "error", "error_code": "invalid_payment_signature", "message": "Invalid signature"}}}
+          },
+          "413": {"description": "Body larger than 256 KiB (route PayloadConfig; actix plain text).", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "429": {"$ref": "#/components/responses/PaymentsRateLimited"},
+          "500": {
+            "description": "Claiming the event failed (DB error), or settlement failed with a DB error or a non-outage provider error. The event outcome is set to `failed` so the retry is processed, not treated as a duplicate.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuickPayError"}, "example": {"status": "error", "error_code": "processing_failed", "message": "Processing failed"}}}
+          },
+          "503": {
+            "description": "QuickPay is not configured on this server, or QuickPay was unavailable (timeout, transport error, 5xx, 429) while the server re-read the checkout. QuickPay retries.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuickPayError"}, "examples": {
+              "not_configured": {"value": {"status": "error", "error_code": "quickpay_not_configured", "message": "QuickPay is not configured"}},
+              "provider_unavailable": {"value": {"status": "error", "error_code": "processing_failed", "message": "Processing failed"}}
+            }}}
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "QuickPayWebhookAck": {
+        "type": "object",
+        "x-rust-type": "ran_models::payments::quickpay::QuickPayWebhookAck",
+        "x-source": "ran-models/src/payments/quickpay/mod.rs",
+        "description": "QuickPay webhook acknowledgement. `duplicate` is omitted (skip_serializing_if = Option::is_none) unless the event id was already claimed.",
+        "required": ["received"],
+        "properties": {
+          "received": {"const": true, "x-rust-type": "bool"},
+          "duplicate": {"const": true, "x-rust-type": "Option<bool>", "description": "Present (true) only for a redelivered event id that was already processed or is being processed."}
+        },
+        "additionalProperties": false,
+        "examples": [{"received": true}, {"received": true, "duplicate": true}]
+      },
+      "QuickPayWebhookEnvelope": {
+        "type": "object",
+        "x-rust-type": "ran_models::payments::quickpay::QuickPayWebhookEnvelope",
+        "x-source": "ran-models/src/payments/quickpay/mod.rs",
+        "description": "Top-level QuickPay event. Unknown fields are ignored. Payer data inside `data` is never read into typed fields or stored.",
+        "required": ["id", "type"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^evt_[A-Za-z0-9]{1,64}$", "x-rust-type": "String", "description": "Event id. The idempotency key (QuickPayWebhookEvent.EventID). Any other shape → 400."},
+          "type": {"type": "string", "x-rust-type": "String (field r#type)", "description": "checkout.paid, checkout.expired and checkout.extra_payment are processed. Everything else (withdrawal.*, payout_account.*, unknown) is acknowledged with 200 and recorded as `ignored`."},
+          "livemode": {"type": ["boolean", "null"], "x-rust-type": "Option<bool>", "description": "Must equal the server mode (QUICKPAY_MODE=live → true) on the three processed checkout.* types; ignored events are acknowledged before this check."},
+          "test": {"type": ["boolean", "null"], "x-rust-type": "Option<bool>", "description": "true marks a dashboard test delivery: acknowledged with 200, never processed."},
+          "data": {"x-rust-type": "serde_json::Value", "description": "Event object, defaulting to null. checkout.paid / checkout.expired: `data` IS the checkout (see QuickPayCheckoutEventData): checkout id at `data.id`, transaction id at `data.metadata.transaction_id`. checkout.extra_payment: see QuickPayExtraPaymentEventData: checkout id at `data.checkout.id`, transaction id at `data.checkout.metadata.transaction_id`, payment id at `data.payment.id` (a JSON integer). Must be an object for the processed types."}
+        },
+        "additionalProperties": true,
+        "examples": [{"id": "evt_example001", "type": "checkout.paid", "livemode": false, "data": {"id": "cs_example123", "object": "checkout", "status": "paid", "amount": 50000, "currency": "PHP", "livemode": false, "reference": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "metadata": {"transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"}}}]
+      },
+      "QuickPayCheckoutEventData": {
+        "type": "object",
+        "description": "`data` of checkout.paid and checkout.expired: the checkout object. Only `id` and `metadata.transaction_id` are read from the event; status, amount, currency, livemode and reference are re-read from GET /checkouts/{id} before anything is settled.",
+        "required": ["id"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^cs_[A-Za-z0-9]{1,64}$", "description": "Checkout id. Looked up against WebTransaction.ProviderCheckoutID."},
+          "object": {"const": "checkout"},
+          "status": {"type": "string", "description": "open, paid or expired. Informational here."},
+          "amount": {"type": "integer", "description": "Centavos. Informational here."},
+          "currency": {"type": "string"},
+          "livemode": {"type": "boolean"},
+          "reference": {"type": ["string", "null"], "description": "Set at creation to the gs-api transaction_id."},
+          "metadata": {"$ref": "#/components/schemas/QuickPayMetadata"}
+        },
+        "additionalProperties": true,
+        "examples": [{"id": "cs_example123", "object": "checkout", "status": "paid", "amount": 50000, "currency": "PHP", "livemode": false, "reference": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "metadata": {"transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"}}]
+      },
+      "QuickPayExtraPaymentEventData": {
+        "type": "object",
+        "description": "`data` of checkout.extra_payment: a second payment landed on an already-paid checkout. gs-api never credits it; it sends a Discord alert so an administrator refunds it by hand in the QuickPay dashboard.",
+        "required": ["checkout", "payment"],
+        "properties": {
+          "checkout": {"$ref": "#/components/schemas/QuickPayCheckoutEventData"},
+          "payment": {
+            "type": "object",
+            "properties": {"id": {"type": "integer", "description": "QuickPay payment id (a JSON integer, not a string). Included in the alert."}},
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true,
+        "examples": [{"checkout": {"id": "cs_example123", "object": "checkout", "status": "paid"}, "payment": {"id": 48213, "amount": 50000, "currency": "PHP"}}]
+      },
+      "QuickPayMetadata": {
+        "type": "object",
+        "x-rust-type": "ran_models::payments::quickpay::QuickPayMetadata",
+        "x-source": "ran-models/src/payments/quickpay/mod.rs",
+        "description": "Checkout metadata gs-api sets at creation. Both values are UUID strings.",
+        "required": ["transaction_id", "recharge_id"],
+        "properties": {
+          "transaction_id": {"type": "string", "format": "uuid", "description": "WebTransaction.TransactionID (also the checkout reference)."},
+          "recharge_id": {"type": "string", "format": "uuid", "description": "RechargeInfo.id of the purchased package."}
+        },
+        "additionalProperties": true,
+        "examples": [{"transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5", "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"}]
+      },
       "WebhookMessage": {
         "type": "object",
         "required": ["message"],

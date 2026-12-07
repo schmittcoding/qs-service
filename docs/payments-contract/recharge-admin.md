@@ -61,7 +61,7 @@ The approving administrator is not recorded anywhere (there is a TODO in the cod
 | `page` | Optional, default `1` | Cast `usize → i16`. The SQL computes `OFFSET = page × limit`, so **`page=0` is the first page** and the default `1` skips the first `limit` rows. |
 | `limit` | Optional, default `10` | Cast to `i16`, not clamped |
 | `search` | Optional string | `UserName LIKE '%search%'` **or** `RefferenceCode = search` |
-| `method[]` | Optional, repeatable i16 | Transaction types (1–4). An empty list means all. |
+| `method[]` | Optional, repeatable i16 | Transaction types (1–5). An empty list means all. |
 | `status[]` | Optional, repeatable i16 | Transaction statuses (0–2). An empty list means all. |
 
 The query is parsed by `serde_qs` (depth 5, non-strict). Brackets may be written `[]`, indexed `[0]`, or percent-encoded. Repeating a key without brackets (`status=0&status=1`) is **not** supported.
@@ -157,8 +157,8 @@ The response does not echo `page` or `limit`. A DB failure returns **500** `{"er
 
 | Field | Required / nullable | Validation and interpretation |
 | --- | --- | --- |
-| `type` | Required i16 | Payment method 1–4; this decides how players pay |
-| `amount` | Required f64 | Price. It is charged in USD for PayPal and PHP for PayMongo. |
+| `type` | Required i16 | Payment method 1–5; this decides how players pay |
+| `amount` | Required f64 | Price. It is charged in USD for PayPal and PHP for PayMongo and QuickPay. For type 5 (QuickPay) it must be a whole-peso amount from 100 to 50,000, or the request fails with 400 before any SQL. |
 | `discount` | Optional, nullable f64 | Display-only. Written when present and non-null; otherwise the column default applies. |
 | `points` | Required f64 | R-Coin credited on approval |
 | `status` | Required i16 | `1` makes it visible to players |
@@ -169,6 +169,7 @@ The handler runs an inline `INSERT` (not a stored procedure). `RechargeID` defau
 | --- | --- | --- |
 | 200 | `{"message":"Added new recharge info successfully"}` | Inserted |
 | 400 / 413 / 415 | text | Bad JSON, more than 2 MiB, or wrong content type |
+| 400 | `{"status":"error","message":"QuickPay packages require a whole-peso PHP price from 100 to 50000"}` | `type` 5 with an invalid `amount` |
 | 404 | `{"error":"recharge info not found"}` | Zero rows affected |
 | 500 | `{"error":"Database connection error"}` | Pool failure |
 | 500 | `{"error":"Failed to update status"}` | INSERT failure (the message text is wrong) |
@@ -179,7 +180,7 @@ The handler runs an inline `INSERT` (not a stored procedure). `RechargeID` defau
 
 The body is `AddRechargeInfo`, as above. The update sets `type`, `amount`, `points` and `status`. **`discount` is ignored on update**: the column is not in the `SET` clause, so the returned row shows the stored discount.
 
-On success the response is the updated `RechargeInfo` (`OUTPUT inserted.*`). An unknown ID or a DB failure returns **500** `{"error":"Failed to fetch recharge info"}`.
+On success the response is the updated `RechargeInfo` (`OUTPUT inserted.*`). An unknown ID or a DB failure returns **500** `{"error":"Failed to fetch recharge info"}`. The type-5 price rule from create applies here too, before the DB call: 400 `{"status":"error","message":"QuickPay packages require a whole-peso PHP price from 100 to 50000"}`.
 
 ### List gateways
 

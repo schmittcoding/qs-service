@@ -1,8 +1,12 @@
 use crate::{
     database::DBState, middleware::session::get_user_session, routes::payments::paymongo_integration::{create_paymongo_checkout_session, PayMongoWebhookPayload, PaymentDataAttributes}, states::{AppState, CachedTransactions}
 };
+use crate::services::quickpay::{
+    type5_hidden_for_purchase, type5_visible, verify::{price_to_centavos, CreateOutcome}, INVALID_PRICE_MESSAGE,
+};
+use ran_db_core::webmanager::quickpay::WebQuickPayTrait;
 use ran_db_core::webmanager::user::cache::invalidate_profile;
-use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{get, http::StatusCode, post, web, HttpRequest, HttpResponse, Responder};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use std::{env, error::Error, sync::Arc, time::Duration};
@@ -22,7 +26,7 @@ use paypal_rs::{
 use ran_db_core::webmanager::transaction::WebTransactionTrait;
 use ran_models::{
     payments::{
-        gcash::GCashTransaction, wise::WiseTransaction, GatewayInfo, RechargeInfo, Transaction, TransactionInfo, WebTransaction, WebTransactionResponse
+        gcash::GCashTransaction, quickpay::{QuickPayCheckoutResponse, QUICKPAY_PAYMENT_TYPE}, wise::WiseTransaction, GatewayInfo, RechargeInfo, Transaction, TransactionInfo, WebTransaction, WebTransactionResponse
     },
     users::ProfileData,
     PaginationParams,
@@ -34,10 +38,13 @@ use uuid::Uuid;
 use serde::{Deserialize};
 
 mod paymongo_integration;
+pub(crate) mod quickpay;
 
-#[derive(Debug, Deserialize)]
+use self::quickpay::quickpay_error;
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "lowercase")] // allows tagged deserialization
-enum TransactionPayload {
+pub(crate) enum TransactionPayload {
     GCash(GCashTransaction),
     Wise(WiseTransaction)
 }
@@ -46,10 +53,28 @@ enum TransactionPayload {
 const CACHE_VALIDITY_SECS: u64 = 30;
 const MAX_QUERY_LIMIT: i64 = 100;
 
+/// Whether the session belongs to an admin. A missing or unreadable session counts as anonymous.
+async fn session_is_admin(session: actix_session::Session) -> bool {
+    get_user_session(session)
+        .await
+        .is_ok_and(|profile| profile.user_role() == "admin")
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/payments/get-recharge-info",
+    tag = "Payments",
+    security((), ("cookie_session" = [])),
+    responses(
+        (status = 200, description = "Active recharge packages. QuickPay (type 5) packages are listed only when QuickPay is configured and, while it is admin-only, only to admins", body = Vec<RechargeInfo>),
+        (status = 500, description = "Failed to fetch recharge info", body = serde_json::Value)
+    )
+)]
 #[get("/get-recharge-info")]
 async fn get_recharge_info(
+    session: actix_session::Session,
     db: web::Data<Arc<crate::database::DBState>>,
-    _state: web::Data<Arc<AppState>>,
+    state: web::Data<Arc<AppState>>,
 ) -> impl Responder {
     // Try to get from cache first for better performance
     let _cache_key = "recharge_info_list";
@@ -83,6 +108,17 @@ async fn get_recharge_info(
             }
             */
 
+            // The session is read only when a type-5 row could be hidden by the admin-only rule
+            let admin_only = state.quickpay.as_ref().map(|client| client.admin_only());
+            let needs_session = admin_only == Some(true)
+                && recharge_list.iter().any(|r| r.r#type == QUICKPAY_PAYMENT_TYPE);
+            let is_admin = needs_session && session_is_admin(session).await;
+
+            let recharge_list: Vec<RechargeInfo> = recharge_list
+                .into_iter()
+                .filter(|r| r.r#type != QUICKPAY_PAYMENT_TYPE || type5_visible(admin_only, is_admin, r.status))
+                .collect();
+
             HttpResponse::Ok().json(recharge_list)
         }
         Err(e) => {
@@ -93,10 +129,26 @@ async fn get_recharge_info(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/payments/get-recharge-info/{id}",
+    tag = "Payments",
+    security((), ("cookie_session" = [])),
+    params(
+        ("id" = Uuid, Path, description = "Recharge package ID")
+    ),
+    responses(
+        (status = 200, description = "Recharge package", body = RechargeInfo),
+        (status = 400, description = "Nil UUID", body = serde_json::Value),
+        (status = 404, description = "Unknown ID, database error or hidden QuickPay package: {\"message\":\"Recharge ID not found\"}", body = serde_json::Value)
+    )
+)]
 #[get("/get-recharge-info/{id}")]
 async fn get_recharge_info_by_id_endpoint(
     path: web::Path<Uuid>,
+    session: actix_session::Session,
     db: web::Data<Arc<crate::database::DBState>>,
+    state: web::Data<Arc<AppState>>,
 ) -> impl Responder {
     let recharge_id = path.into_inner();
 
@@ -107,14 +159,24 @@ async fn get_recharge_info_by_id_endpoint(
         }));
     }
 
-    match db.web_db.get_recharge_info_by_id(recharge_id).await {
-        Ok(recharge_info) => HttpResponse::Ok().json(recharge_info),
-        Err(e) => {
-            tracing::error!("❌ Failed to fetch recharge info: {:?}", e);
-            HttpResponse::InternalServerError()
-                .json(json!({ "error": "Failed to fetch recharge info" }))
+    let not_found = || HttpResponse::NotFound().json(json!({
+        "message": "Recharge ID not found"
+    }));
+
+    let Some(recharge_info) = get_recharge_info_by_id(recharge_id, &db).await else {
+        return not_found();
+    };
+
+    // A hidden type-5 package is indistinguishable from an unknown ID
+    if recharge_info.r#type == QUICKPAY_PAYMENT_TYPE {
+        let admin_only = state.quickpay.as_ref().map(|client| client.admin_only());
+        let is_admin = admin_only == Some(true) && session_is_admin(session).await;
+        if !type5_visible(admin_only, is_admin, recharge_info.status) {
+            return not_found();
         }
     }
+
+    HttpResponse::Ok().json(recharge_info)
 }
 
 async fn get_recharge_info_by_id(
@@ -646,6 +708,144 @@ async fn handle_paymongo_transaction(
     }
 }
 
+async fn handle_quickpay_transaction(
+    session: ProfileData,
+    recharge_info: RechargeInfo,
+    db: &web::Data<Arc<DBState>>,
+    state: &web::Data<Arc<AppState>>,
+) -> HttpResponse {
+    // Checked first so a player never learns type 5 exists, not even from a 503
+    let admin_only = state.quickpay.as_ref().map(|client| client.admin_only());
+    if type5_hidden_for_purchase(admin_only, session.user_role() == "admin") {
+        return HttpResponse::NotFound().json(json!({
+            "message": "Recharge ID not found"
+        }));
+    }
+
+    let Some(client) = state.quickpay.as_ref() else {
+        return quickpay_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "quickpay_not_configured",
+            "QuickPay is not configured",
+        );
+    };
+
+    if recharge_info.status != 1 {
+        return HttpResponse::NotFound().json(json!({
+            "message": "Recharge ID not found"
+        }));
+    }
+
+    let Ok(centavos) = price_to_centavos(recharge_info.amount) else {
+        tracing::warn!("QuickPay package {} has an invalid price", recharge_info.id);
+        return quickpay_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_package_price",
+            INVALID_PRICE_MESSAGE,
+        );
+    };
+
+    let transaction_data = Transaction {
+        user_num: session.user_num,
+        user_name: session.user_name,
+        r#type: QUICKPAY_PAYMENT_TYPE,
+        amount: recharge_info.amount,
+        points: recharge_info.points,
+    };
+
+    let transaction_id = match db.web_db.transact(transaction_data).await {
+        Ok(id) => id,
+        Err(err) => {
+            tracing::error!("Failed to create QuickPay transaction: {:?}", err);
+            return HttpResponse::UnprocessableEntity().json(json!({
+                "message": "Transaction processed without data",
+                "recharge_info": recharge_info
+            }));
+        }
+    };
+
+    let checkout = match client.create_checkout(transaction_id, recharge_info.id, centavos).await {
+        CreateOutcome::Created(checkout) => checkout,
+        CreateOutcome::Ambiguous => {
+            return quickpay_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "checkout_unavailable",
+                "QuickPay is temporarily unavailable. Please try again in a few minutes.",
+            );
+        }
+        CreateOutcome::Rejected { status, code } => {
+            tracing::warn!(
+                %transaction_id,
+                status,
+                code = code.unwrap_or("unknown"),
+                "QuickPay rejected the checkout"
+            );
+            return quickpay_error(
+                StatusCode::BAD_GATEWAY,
+                "checkout_rejected",
+                "QuickPay could not start this checkout. Please try another payment method.",
+            );
+        }
+    };
+
+    // Never return the URL of a checkout that is not bound to the transaction
+    match db
+        .web_db
+        .attach_quickpay_checkout(transaction_id, &checkout.id, checkout.livemode)
+        .await
+    {
+        Ok(1) => {}
+        Ok(affected) => {
+            tracing::error!(%transaction_id, checkout_id = %checkout.id, affected, "QuickPay checkout was not bound");
+            return checkout_bind_failed();
+        }
+        Err(err) => {
+            tracing::error!(%transaction_id, checkout_id = %checkout.id, "Failed to bind QuickPay checkout: {err:#}");
+            return checkout_bind_failed();
+        }
+    }
+
+    tracing::info!(%transaction_id, checkout_id = %checkout.id, "QuickPay checkout created");
+
+    HttpResponse::Ok().json(QuickPayCheckoutResponse {
+        message: "QuickPay checkout created".to_string(),
+        checkout_session_id: checkout.id,
+        status: "open".to_string(),
+        approval_url: checkout.url,
+        recharge_info,
+        transaction_id,
+        expires_at: checkout.expires_at,
+    })
+}
+
+fn checkout_bind_failed() -> HttpResponse {
+    quickpay_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "checkout_bind_failed",
+        "Could not start the QuickPay checkout. Please try again.",
+    )
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/payments/transaction/{id}",
+    tag = "Payments",
+    security(("cookie_session" = [])),
+    params(
+        ("id" = Uuid, Path, description = "Recharge package ID")
+    ),
+    request_body(content = Option<TransactionPayload>, description = "GCash (type 1) or Wise (type 3) payment details; no body for PayPal (2), PayMongo (4) and QuickPay (5)", content_type = "application/json"),
+    responses(
+        (status = 200, description = "QuickPayCheckoutResponse for QuickPay (type 5); legacy per-type JSON for types 1-4", body = QuickPayCheckoutResponse),
+        (status = 400, description = "Missing transaction data; Invalid transaction data (including a body sent for a type-5 package visible to the caller); or invalid_package_price", body = serde_json::Value),
+        (status = 403, description = "EMAIL_NOT_VERIFIED", body = serde_json::Value),
+        (status = 404, description = "Recharge ID not found (also for hidden or inactive QuickPay packages, including when a body is sent for a type-5 package the caller cannot see)", body = serde_json::Value),
+        (status = 422, description = "Transaction processed without data", body = serde_json::Value),
+        (status = 500, description = "No session found, or checkout_bind_failed", body = serde_json::Value),
+        (status = 502, description = "checkout_rejected", body = serde_json::Value),
+        (status = 503, description = "quickpay_not_configured or checkout_unavailable", body = serde_json::Value)
+    )
+)]
 #[post("/transaction/{id}")]
 pub async fn transaction(
     path: web::Path<Uuid>,
@@ -702,6 +902,21 @@ pub async fn transaction(
         },
         (4, None) => {
             handle_paymongo_transaction(session, recharge_info, &db).await
+        }
+        (QUICKPAY_PAYMENT_TYPE, None) => {
+            handle_quickpay_transaction(session, recharge_info, &db, &state).await
+        }
+        // A body must not reveal a hidden type-5 package through the 400 below
+        (QUICKPAY_PAYMENT_TYPE, Some(_))
+            if !type5_visible(
+                state.quickpay.as_ref().map(|client| client.admin_only()),
+                session.user_role() == "admin",
+                recharge_info.status,
+            ) =>
+        {
+            HttpResponse::NotFound().json(json!({
+                "message": "Recharge ID not found"
+            }))
         }
         _ => {
             tracing::warn!("No data provided for transaction type {}", recharge_info.r#type);
@@ -1411,6 +1626,12 @@ async fn get_recharge_logs(
 pub fn configure(cfg: &mut actix_web::web::ServiceConfig) {
     cfg.service(paypal_webhook)
         .service(paymongo_webhook)
+        .service(
+            web::scope("/webhook/quickpay")
+                .wrap(crate::services::rate_limit::webhook_rate_limiter())
+                .app_data(web::PayloadConfig::new(262_144))
+                .service(quickpay::quickpay_webhook),
+        )
         .service(get_recharge_info)
         .service(transaction)
         .service(get_gateway_info)

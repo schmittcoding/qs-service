@@ -12,7 +12,7 @@ use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use tokio::{sync::{broadcast, Mutex, RwLock}, time::Instant};
 use uuid::Uuid;
 
-use crate::services::{cache::{LevelRankingCache, RankingCache, SimpleVecCache}, smtp};
+use crate::services::{cache::{LevelRankingCache, RankingCache, SimpleVecCache}, quickpay::{self, QuickPayClient}, smtp};
 
 #[derive(Debug, Clone)]
 pub struct CachedLevelCapRaceLeaderboard {
@@ -40,6 +40,8 @@ pub struct AppState {
     pub smtp_transport: AsyncSmtpTransport<Tokio1Executor>,
     pub smtp_from_email: String,
     pub suppression_cache: Arc<RwLock<HashSet<String>>>,
+    /// `None` when QuickPay is disabled or misconfigured; loaded once at startup.
+    pub quickpay: Option<QuickPayClient>,
 }
 
 impl AppState {
@@ -82,6 +84,7 @@ impl AppState {
             smtp_transport,
             smtp_from_email,
             suppression_cache: Arc::new(RwLock::new(HashSet::new())),
+            quickpay: quickpay::load(),
         };
 
         // Pre-fetch the PayPal token and handle errors gracefully
