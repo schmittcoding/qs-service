@@ -19,21 +19,29 @@ FRAGMENTS = ("payments", "webhooks", "recharge-admin")
 # Route files and the URL prefix actix mounts them under (main.rs + routes/mod.rs + routes/admin/mod.rs, API_VERSION=1).
 ROUTE_SOURCES = {
     "ran-access-point/src/routes/payments/mod.rs": "/api/v1/payments",
+    "ran-access-point/src/routes/payments/quickpay.rs": "/api/v1/payments/webhook/quickpay",
     "ran-access-point/src/routes/admin/recharge/mod.rs": "/admin/v1/recharge",
 }
 SOURCE_FILES = [
     *ROUTE_SOURCES,
     "ran-access-point/src/routes/payments/paymongo_integration.rs",
+    "ran-access-point/src/services/quickpay/mod.rs",
+    "ran-access-point/src/services/quickpay/verify.rs",
+    "ran-access-point/src/services/quickpay/settle.rs",
+    "ran-access-point/src/services/quickpay/reconcile.rs",
+    "ran-access-point/src/services/rate_limit.rs",
     "ran-access-point/src/routes/mod.rs",
     "ran-access-point/src/routes/admin/mod.rs",
     "ran-access-point/src/services/jwt.rs",
     "ran-access-point/src/middleware/session/mod.rs",
     "ran-models/src/payments/mod.rs",
     "ran-models/src/payments/gcash/mod.rs",
+    "ran-models/src/payments/quickpay/mod.rs",
     "ran-models/src/payments/wise/mod.rs",
     "ran-models/src/admin/mod.rs",
     "ran-models/src/lib.rs",
     "ran-db-core/src/webmanager/transaction/mod.rs",
+    "ran-db-core/src/webmanager/quickpay/mod.rs",
     "db-scripts/webdb/Procedures/Administration/sp_GetWebTransactions.sql",
     "db-scripts/webdb/Triggers/trg_AddWebPoints.sql",
 ]
@@ -51,7 +59,7 @@ def assemble():
             "version": CONTRACT_DATE,
             "description": (
                 "Source-derived contract for the gs-api player payment endpoints (/api/v1/payments), "
-                "the PayPal and PayMongo webhooks, and the administrator recharge endpoints (/admin/v1/recharge). "
+                "the PayPal, PayMongo and QuickPay webhooks, and the administrator recharge endpoints (/admin/v1/recharge). "
                 "Documents current behavior, including known quirks (see errors.md). Players authenticate with an "
                 "actix-session cookie; administrators with an HS256 bearer JWT. Request bodies are not strict: "
                 "unknown JSON fields are ignored. Examples are fixtures, not production records. See README.md."
@@ -190,7 +198,7 @@ def make_postman(spec):
     collection = {
         "info": {"name": "RAN Online GS Payments & Recharge API — " + CONTRACT_DATE,
                  "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
-                 "description": "Source-derived examples. Fill session_cookie (value of the player session cookie after login) and admin_jwt (from POST /admin/v1/auth/authenticate). No credentials included. Webhook requests are unsigned in the current implementation and would change real transactions."},
+                 "description": "Source-derived examples. Fill session_cookie (value of the player session cookie after login) and admin_jwt (from POST /admin/v1/auth/authenticate). No credentials included. The PayPal and PayMongo webhook requests are unsigned in the current implementation and would change real transactions. The QuickPay webhook request needs a QuickPay-Signature header computed with your own webhook secret; without it the server answers 401."},
         "variable": [{"key": key, "value": value, "type": "string"} for key, value in variables.items()],
         "item": [{"name": name, "item": items} for name, items in groups.items()],
     }

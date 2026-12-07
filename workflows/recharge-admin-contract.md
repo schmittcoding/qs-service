@@ -11,7 +11,7 @@ export type WebTransactionResponse = {
   transaction_id: string;        // UUID
   user_num: number;
   user_name: string;
-  transaction_type: number;      // 1 = GCash, 2 = PayPal
+  transaction_type: number;      // 1 = GCash, 2 = PayPal, 3 = Wise, 4 = PayMongo, 5 = QuickPay
   transaction_time: string;      // ISO 8601 local datetime
   transaction_price: number;
   transaction_status: number;    // 0 = Pending, 1 = Approved, 2 = Declined
@@ -26,7 +26,7 @@ export type WebTransactionResponse = {
 // payments/mod.rs → RechargeInfo
 export type RechargeInfo = {
   id: string;             // UUID
-  type: number;           // recharge type
+  type: number;           // recharge type: 1 = GCash, 2 = PayPal, 3 = Wise, 4 = PayMongo, 5 = QuickPay
   amount: number;
   discount: number | null;
   points: number;
@@ -70,7 +70,7 @@ export type PaginationParams = {
   page?: number;
   limit?: number;
   status?: number;   // 0 = Pending, 1 = Approved, 2 = Declined
-  category?: number; // 1 = GCash, 2 = PayPal
+  category?: number; // 1 = GCash, 2 = PayPal, 3 = Wise, 4 = PayMongo, 5 = QuickPay
   search?: string;
   start_date?: string;
   end_date?: string;
@@ -81,7 +81,7 @@ export type TransactionFilterParams = {
   page?: number;
   limit?: number;
   search?: string;
-  method?: number[];  // transaction type: 1 = GCash, 2 = PayPal (multi-value)
+  method?: number[];  // transaction type: 1 = GCash, 2 = PayPal, 3 = Wise, 4 = PayMongo, 5 = QuickPay (multi-value)
   status?: number[];  // 0 = Pending, 1 = Approved, 2 = Declined (multi-value)
 };
 ```
@@ -217,7 +217,7 @@ Update an existing payment gateway account by UUID.
 
 ## Notes
 
-- `transaction_type` / `method` values: `1` = GCash, `2` = PayPal.
+- `transaction_type` / `method` values: `1` = GCash, `2` = PayPal, `3` = Wise, `4` = PayMongo, `5` = QuickPay.
 - `transaction_status` / `status` values: `0` = Pending, `1` = Approved, `2` = Declined.
 - `GET /recharge` uses `TransactionFilterParams` (multi-value `method[]` and `status[]`). The legacy `GET /recharge-logs` still uses single-value `PaginationParams` with `category`.
 - `GET /recharge` results are always sorted pending-first by the stored procedure — no client-side reordering needed.

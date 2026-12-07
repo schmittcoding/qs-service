@@ -139,6 +139,94 @@
     }
   },
   {
+    "path": "/api/v1/payments/webhook/quickpay",
+    "method": "post",
+    "name": "checkout_paid",
+    "media_type": "application/json",
+    "value": {
+      "id": "evt_example001",
+      "type": "checkout.paid",
+      "livemode": false,
+      "data": {
+        "id": "cs_example123",
+        "object": "checkout",
+        "status": "paid",
+        "amount": 50000,
+        "currency": "PHP",
+        "livemode": false,
+        "reference": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5",
+        "metadata": {
+          "transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5",
+          "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"
+        }
+      }
+    }
+  },
+  {
+    "path": "/api/v1/payments/webhook/quickpay",
+    "method": "post",
+    "name": "checkout_expired",
+    "media_type": "application/json",
+    "value": {
+      "id": "evt_example002",
+      "type": "checkout.expired",
+      "livemode": false,
+      "data": {
+        "id": "cs_example123",
+        "object": "checkout",
+        "status": "expired",
+        "amount": 50000,
+        "currency": "PHP",
+        "livemode": false,
+        "reference": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5",
+        "metadata": {
+          "transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5",
+          "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"
+        }
+      }
+    }
+  },
+  {
+    "path": "/api/v1/payments/webhook/quickpay",
+    "method": "post",
+    "name": "checkout_extra_payment",
+    "media_type": "application/json",
+    "value": {
+      "id": "evt_example003",
+      "type": "checkout.extra_payment",
+      "livemode": false,
+      "data": {
+        "checkout": {
+          "id": "cs_example123",
+          "object": "checkout",
+          "status": "paid",
+          "metadata": {
+            "transaction_id": "9f1c2d3e-4b5a-4c6d-8e7f-a0b1c2d3e4f5",
+            "recharge_id": "6e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b"
+          }
+        },
+        "payment": {
+          "id": 48213,
+          "amount": 50000,
+          "currency": "PHP"
+        }
+      }
+    }
+  },
+  {
+    "path": "/api/v1/payments/webhook/quickpay",
+    "method": "post",
+    "name": "ignored_test",
+    "media_type": "application/json",
+    "value": {
+      "id": "evt_example004",
+      "type": "checkout.paid",
+      "livemode": false,
+      "test": true,
+      "data": {}
+    }
+  },
+  {
     "path": "/admin/v1/recharge/update-recharge-info/{id}",
     "method": "put",
     "name": "update",

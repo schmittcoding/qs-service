@@ -20,11 +20,12 @@ Serialization rules shared by every struct below:
 |---|---|---|
 | `GET /api/v1/payments/get-recharge-info` | — | `Vec<RechargeInfo>` |
 | `GET /api/v1/payments/get-recharge-info/{id}` | path `Uuid` | `RechargeInfo` |
-| `POST /api/v1/payments/transaction/{id}` | path `Uuid` + `Option<Json<TransactionPayload>>` | `TransactionAccepted` \| `PayPalApproval` \| `PayMongoCheckoutCreated` (`json!`) |
+| `POST /api/v1/payments/transaction/{id}` | path `Uuid` + `Option<Json<TransactionPayload>>` | `TransactionAccepted` \| `PayPalApproval` \| `PayMongoCheckoutCreated` (`json!`) \| `QuickPayCheckoutResponse` (type 5) |
 | `GET /api/v1/payments/get-gateway-info` | — | `Vec<GatewayInfo>` |
 | `GET /api/v1/payments/get-recharge-logs` | `Query<PaginationParams>` | `TransactionPage` (`json!`, `data: Vec<WebTransactionResponse>`) |
 | `POST /api/v1/payments/webhook/paypal` | `Json<serde_json::Value>` (see `PayPalWebhookEvent` schema) | `{message}` |
 | `POST /api/v1/payments/webhook/paymongo` | raw bytes → `PayMongoWebhookPayload` | text |
+| `POST /api/v1/payments/webhook/quickpay` | raw bytes (`web::Bytes`, 256 KiB), signature-checked, then → `QuickPayWebhookEnvelope` | `QuickPayWebhookAck` |
 | `GET /admin/v1/recharge` | `TransactionFilterParams` via `serde_qs` | `AdminTransactionPage` (`json!`) |
 | `GET /admin/v1/recharge/recharge-logs` | `Query<PaginationParams>` | `TransactionPage` (`json!`) |
 | `PUT /admin/v1/recharge/update-transaction/{id}` | path `Uuid` + `Query<UpdateStatusParams>` | `{message}` |
@@ -47,6 +48,7 @@ There is no Rust enum for any of these. They are raw `i16` (`SMALLINT`) literals
 | `2` | PayPal | none | `transact` | PayPal webhook `PAYMENT.CAPTURE.COMPLETED` / `DENIED` / `DECLINED` |
 | `3` | Wise | `{"type":"wise", reference_number}` | `transact_v2` | Administrator |
 | `4` | PayMongo | none | `transact` | PayMongo webhook `payment.paid` / `payment.failed` |
+| `5` | QuickPay (`QUICKPAY_PAYMENT_TYPE`) | none | `transact`, then `attach_quickpay_checkout` | QuickPay webhook `checkout.paid` / `checkout.expired`, or the reconcile job, after re-reading the checkout |
 
 | `TransactionStatus` (`transaction_status`, query `status` / `status[]`) | Meaning |
 |---|---|
@@ -305,6 +307,7 @@ TransactionAccepted      {message:"Transaction processed", data:GCashTransaction
 PayPalApproval           {approval_url:String}
 PayMongoCheckoutCreated  {message:"PayMongo Checkout Session created", checkout_session_id:String, status:String,
                           approval_url:String, recharge_info:RechargeInfo}
+QuickPayError            {status:"error", error_code:String, message:String}
 TransactionPage          {page:usize, limit:usize, total_pages:usize, total_items:usize, data:Vec<WebTransactionResponse>}
 AdminTransactionPage     {data:Vec<WebTransactionResponse>, page:i16, limit:i16, total_items:i32}
 AdminRechargeInfoPage    {data:Vec<RechargeInfo>, total_items:usize}
@@ -315,6 +318,14 @@ RechargeAdminError       {error:String}
 ```
 
 `?` means the key appears only on some responses; it is never `null`.
+
+QuickPay response types are Rust structs in `ran-models/src/payments/quickpay/mod.rs` (schemas `QuickPayCheckoutResponse` and `QuickPayWebhookAck` in [openapi.json](openapi.json)):
+
+```text
+QuickPayCheckoutResponse {message:"QuickPay checkout created", checkout_session_id:String, status:"open", approval_url:String,
+                          recharge_info:RechargeInfo, transaction_id:Uuid, expires_at:Option<String>}
+QuickPayWebhookAck       {received:true, duplicate?:true}    // duplicate uses skip_serializing_if = "Option::is_none"
+```
 
 ## Database column mapping
 
